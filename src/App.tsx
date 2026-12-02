@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDownToLine, ArrowLeftRight, ArrowUpRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, HardDrive, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Undo2, Video, X } from "lucide-react";
+import { ArrowLeftRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, HardDrive, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Undo2, Video, X } from "lucide-react";
 import type { FileEntry, Operation, PlannedMove, ScanResult } from "./types";
 
 type Tab = "overview" | "rules" | "history";
@@ -31,7 +31,14 @@ export default function App() {
   const [notice, setNotice] = useState<{kind:"success"|"error"|"info";text:string}|null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [showPlan, setShowPlan] = useState(false);
+  const [planSelected, setPlanSelected] = useState<string[]>([]);
   const [rules, setRules] = useState<OrganizingRule[]>([]);
+  const [savedRules, setSavedRules] = useState<OrganizingRule[]>([]);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyStatus, setHistoryStatus] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [lastScanAt, setLastScanAt] = useState<number | null>(null);
+  const [lastFolderChangeAt, setLastFolderChangeAt] = useState<number | null>(null);
   const [newRuleName, setNewRuleName] = useState("");
   const [newRuleExtensions, setNewRuleExtensions] = useState("");
   const [watching, setWatching] = useState(false);
@@ -43,7 +50,9 @@ export default function App() {
   const refreshRules = useCallback(async () => {
     if (!isDesktop) return;
     try {
-      setRules(await invoke<OrganizingRule[]>("list_organizing_rules"));
+      const loaded = await invoke<OrganizingRule[]>("list_organizing_rules");
+      setRules(loaded);
+      setSavedRules(loaded);
     } catch (error) {
       setNotice({ kind: "error", text: String(error) });
     }
@@ -73,6 +82,7 @@ export default function App() {
       const result = await invoke<ScanResult>("scan_directory", { path });
       setFolder(result.folder);
       setFiles(result.files);
+      setLastScanAt(Date.now());
       setVisibleFileCount(100);
       const availablePaths = new Set(result.files.map(file => file.path));
       setSelected(current => preserveSelection ? current.filter(item => availablePaths.has(item)) : []);
@@ -82,10 +92,12 @@ export default function App() {
   }, [folder]);
 
   const saveRules = async () => {
+    if (ruleErrors.length) { setNotice({ kind: "error", text: "Fix the rule issues shown below before saving." }); return; }
     setLoading(true);
     try {
       const saved = await invoke<OrganizingRule[]>("save_organizing_rules", { rules });
       setRules(saved);
+      setSavedRules(saved);
       if (folder) await scan(folder, true);
       setNotice({ kind: "success", text: "Your organizing rules were saved on this device." });
     } catch (error) {
@@ -95,6 +107,7 @@ export default function App() {
     }
   };
 
+  const updateRule = (index: number, patch: Partial<OrganizingRule>) => setRules(current => current.map((rule,i) => i === index ? { ...rule, ...patch } : rule));
   const addRule = () => {
     const name = newRuleName.trim();
     const extensions = newRuleExtensions.split(",").map(value => value.trim().replace(/^\\./, "").toLowerCase()).filter(Boolean);
@@ -109,6 +122,13 @@ export default function App() {
     setNotice({ kind: "info", text: "Category added to the draft. Save your changes to use it." });
   };
 
+  const selectVisibleEligible = () => setSelected(current => [...new Set([...current, ...visibleEligible.map(file => file.path)])]);
+  const invertVisibleEligible = () => {
+    const paths = new Set(visibleEligible.map(file => file.path));
+    setSelected(current => [...current.filter(path => !paths.has(path)), ...visibleEligible.filter(file => !selected.includes(file.path)).map(file => file.path)]);
+  };
+  const togglePlanItem = (source: string, checked: boolean) => setPlanSelected(current => checked ? [...current, source] : current.filter(path => path !== source));
+
   const toggleWatching = async () => {
     if (!folder || !isDesktop) return;
     try {
@@ -119,7 +139,8 @@ export default function App() {
       } else {
         await invoke("start_folder_watch", { path: folder });
         setWatching(true);
-        setNotice({ kind: "success", text: "Folder monitoring is on. New changes refresh the preview only." });
+        setLastFolderChangeAt(null);
+        setNotice({ kind: "success", text: "Monitoring is on. New files refresh the list but remain unselected; nothing moves automatically." });
       }
     } catch (error) {
       setNotice({ kind: "error", text: String(error) });
@@ -135,7 +156,7 @@ export default function App() {
     void listen("folder-changed", () => {
       if (debounce !== undefined) window.clearTimeout(debounce);
       debounce = window.setTimeout(() => {
-        if (active) void scan(folder, true);
+        if (active) { setLastFolderChangeAt(Date.now()); void scan(folder, true); }
       }, 650);
     }).then(stop => {
       if (active) unlisten = stop;
@@ -155,19 +176,21 @@ export default function App() {
     setLoading(true);
     try {
       const result = await invoke<PlannedMove[]>("preview_organize", { path: folder, selectedPaths: selected });
-      setPlan(result); setShowPlan(true);
+      setPlan(result);
+      setPlanSelected(result.filter(item => !item.conflict).map(item => item.source));
+      setShowPlan(true);
       setNotice({kind:"info",text:`${result.filter(x=>!x.conflict).length} safe moves ready to review`});
     } catch(e) { setNotice({kind:"error",text:String(e)}); }
     finally { setLoading(false); }
   };
   const applyPlan = async () => {
-    const safe = plan.filter(p=>!p.conflict);
+    const safe = plan.filter(p=>!p.conflict && planSelected.includes(p.source));
     if (!safe.length) return;
-    if (!window.confirm(`Move ${safe.length} selected files into their category folders? Existing files will never be overwritten.`)) return;
+    if (!window.confirm("Move " + safe.length + " selected files? Existing files will never be overwritten.")) return;
     setApplying(true);
     try {
       const count = await invoke<number>("apply_moves", { moves: safe });
-      setShowPlan(false); setPlan([]); await scan(folder, true); await refreshHistory();
+      setShowPlan(false); setPlan([]); setPlanSelected([]); await scan(folder, true); await refreshHistory();
       setNotice({kind:"success",text:`Moved ${count} files. Your operation history is updated.`});
     } catch(e) {
       // A later OS-level failure can happen after earlier files have moved.
@@ -185,10 +208,44 @@ export default function App() {
       setNotice({kind:"success",text:"Move successfully undone."});
     } catch(e) { setNotice({kind:"error",text:String(e)}); }
   };
-  const filtered = useMemo(()=>files.filter(f=>f.name.toLowerCase().includes(query.toLowerCase())),[files,query]);
+  const ruleForExtension = (extension: string) => rules.filter(rule => rule.extensions.some(value => value.replace(/^\\./, "").toLowerCase() === extension.toLowerCase())).sort((a,b) => a.priority-b.priority)[0];
+  const eligibleFiles = files.filter(file => Boolean(ruleForExtension(file.extension)));
+  const filtered = useMemo(()=>files.filter(file=>{
+    const category = rules.find(rule => rule.extensions.some(value => value.replace(/^\\./, "").toLowerCase() === file.extension.toLowerCase()))?.name ?? "Unmatched";
+    return file.name.toLowerCase().includes(query.toLowerCase()) && (categoryFilter === "all" || category === categoryFilter);
+  }),[files,query,categoryFilter,rules]);
+  const visibleFiles = filtered.slice(0,visibleFileCount);
+  const visibleEligible = visibleFiles.filter(file => Boolean(ruleForExtension(file.extension)));
   const totalSize = files.reduce((a,f)=>a+f.size,0);
   const extCount = new Set(files.map(f=>f.extension)).size;
   const grouped = [...new Set(plan.map(item => item.category))].map(category=>({category,items:plan.filter(p=>p.category===category)}));
+  const rulesDirty = JSON.stringify(rules) !== JSON.stringify(savedRules);
+  const ruleErrors = (() => {
+    const errors: string[] = [];
+    const names = new Set<string>();
+    const extensions = new Map<string,string>();
+    for (const rule of rules) {
+      const name = rule.name.trim();
+      if (!name || name !== rule.name || name.length > 32 || !/^[a-zA-Z0-9 _-]+$/.test(name) || name.toLowerCase() === "other") errors.push("Invalid folder name: " + (rule.name || "Untitled"));
+      if (names.has(name.toLowerCase())) errors.push("Duplicate category name: " + name);
+      names.add(name.toLowerCase());
+      if (!Number.isInteger(rule.priority) || rule.priority < 0 || rule.priority > 1000) errors.push("Priority for " + name + " must be 0–1000.");
+      if (!rule.extensions.length) errors.push(name + " needs at least one extension.");
+      for (const raw of rule.extensions) {
+        const ext = raw.trim().replace(/^\\./, "").toLowerCase();
+        if (!/^[a-z0-9]{1,12}$/.test(ext)) errors.push("Invalid extension in " + name + ": " + raw);
+        if (extensions.has(ext)) errors.push("." + ext + " is assigned to both " + extensions.get(ext) + " and " + name + ".");
+        else extensions.set(ext,name);
+      }
+    }
+    return [...new Set(errors)];
+  })();
+  const historyFiltered = history.filter(item => {
+    const value = (item.file_name + " " + item.source + " " + item.destination).toLowerCase();
+    return value.includes(historyQuery.toLowerCase()) && (historyStatus === "all" || item.status === historyStatus);
+  });
+  const safePlanCount = plan.filter(item => !item.conflict && planSelected.includes(item.source)).length;
+  const conflictCount = plan.filter(item => item.conflict).length;
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -208,12 +265,8 @@ export default function App() {
       <header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>{tab==="overview"?"Overview":tab==="rules"?"Organization rules":"Activity history"}</b></div><div className="top-actions"><div className="secure"><ShieldCheck size={15}/> On-device processing</div><div className="avatar">A</div></div></header>
       <div className="content">
         {tab==="overview" && <>
-          <div className="welcome-row"><div><div className="eyebrow"><span className="eyebrow-line"/> A LITTLE MORE ORDER, A LOT LESS EFFORT</div><h1>Your files,<br/><em>in their place.</em></h1><p className="intro">A calmer Downloads folder starts with one small step.<br/>Choose a folder and see what Sortlume can tidy up.</p></div><div className="hero-art"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="hero-folder"><Folder size={72} strokeWidth={1.1}/><Sparkles className="hero-spark" size={23}/></div><div className="float-chip chip-a"><FileText size={14}/> Notes.pdf</div><div className="float-chip chip-b"><Image size={14}/> photo.png</div><div className="float-chip chip-c"><Music2 size={14}/> track.mp3</div></div></div>
-          <div className="stats-grid"><div className="stat-card"><div className="stat-icon"><FolderOpen size={17}/></div><span>FILES SCANNED</span><strong>{files.length.toLocaleString()}</strong><small>{folder?"In selected folder":"Waiting for a folder"}</small></div><div className="stat-card"><div className="stat-icon mint"><HardDrive size={17}/></div><span>TOTAL SIZE</span><strong>{fmtSize(totalSize)}</strong><small>Local storage footprint</small></div><div className="stat-card"><div className="stat-icon peach"><File size={17}/></div><span>FILE TYPES</span><strong>{extCount}</strong><small>Unique extensions found</small></div><div className="stat-card"><div className="stat-icon lavender"><ArrowDownToLine size={17}/></div><span>RECENT MOVES</span><strong>{history.filter(h=>h.status==="moved").length}</strong><small>Recorded on this device</small></div></div>
-          <section className="panel folder-panel"><div className="panel-heading"><div><div className="section-kicker">GET STARTED</div><h2>Choose your workspace</h2><p>Pick a folder to scan. Nothing moves until you review and approve a plan.</p></div><div className="step-pill"><span>01</span> SCAN & REVIEW</div></div><div className="folder-picker"><div className="folder-picker-icon"><FolderOpen size={23}/></div><div className="folder-info"><strong>{folder?folder.split(/[\\/]/).filter(Boolean).pop():"No folder selected yet"}</strong><span>{folder||"Choose a folder on your computer to get started"}</span></div><button className="button secondary" onClick={chooseFolder}><Folder size={16}/> Browse folders</button></div>{folder&&<div className="folder-controls"><button className="button secondary small" onClick={()=>scan(folder, true)} disabled={loading}><RefreshCw size={14}/> Rescan</button><button className={watching?"button secondary small watching":"button secondary small"} onClick={toggleWatching} disabled={loading}><ShieldCheck size={14}/>{watching?"Stop monitoring":"Monitor folder"}</button><button className="button primary small" onClick={makePlan} disabled={loading||!selected.length}><Sparkles size={15}/> Preview organization <ArrowUpRight size={14}/></button></div>}</section>
-          {notice&&<div className={`notice ${notice.kind}`}><span>{notice.kind==="success"?<Check size={15}/>:notice.kind==="error"?<X size={15}/>:<Sparkles size={15}/>}</span>{notice.text}<button onClick={()=>setNotice(null)}><X size={14}/></button></div>}
-          {files.length>0&&<section className="panel file-panel"><div className="file-heading"><div><div className="section-kicker">FOLDER CONTENTS</div><h2>What we found <span className="count-badge">{files.length}</span></h2><p className="selection-hint">{selected.length} selected · select only the files you want to organize</p></div><div className="searchbox"><Search size={15}/><input value={query} onChange={e=>{setQuery(e.target.value);setVisibleFileCount(100);}} placeholder="Find a file..."/></div></div><div className="file-list">{filtered.slice(0,visibleFileCount).map(f=>{const Icon=iconFor(f.extension);return <div className="file-row" key={f.path}><div className="file-type-icon"><Icon size={17}/></div><div className="file-name"><strong>{f.name}</strong><span>{f.extension?f.extension.toUpperCase()+" file":"No extension"}</span></div><span className="file-size">{fmtSize(f.size)}</span><input aria-label={`Select ${f.name}`} type="checkbox" checked={selected.includes(f.path)} onChange={e=>setSelected(s=>e.target.checked?[...s,f.path]:s.filter(p=>p!==f.path))}/></div>})}{filtered.length>visibleFileCount&&<div className="list-more"><span>Showing {Math.min(visibleFileCount,filtered.length)} of {filtered.length} files</span><button className="button secondary small" onClick={()=>setVisibleFileCount(count=>count+100)}>Show 100 more <ArrowUpRight size={13}/></button></div>}</div></section>}
-          {showPlan&&<section className="panel plan-panel"><div className="file-heading"><div><div className="section-kicker">REVIEW BEFORE APPLYING</div><h2>Your organization plan</h2><p>Conflicts are skipped. Existing files will never be overwritten.</p></div><button className="icon-button" onClick={()=>setShowPlan(false)}><X size={17}/></button></div>{grouped.map(g=><div className="plan-group" key={g.category}><div className="group-title"><Folder size={15}/>{g.category}<span>{g.items.length} files</span></div>{g.items.map(p=><div className={p.conflict?"plan-row conflict":"plan-row"} key={p.source}><span>{p.file_name}</span><ArrowLeftRight size={14}/><span>{p.destination.split(/[\\/]/).slice(-2).join("/")}</span>{p.conflict&&<small>Already exists</small>}</div>)}</div>)}<div className="plan-footer"><span>{plan.filter(p=>!p.conflict).length} safe · {plan.filter(p=>p.conflict).length} conflicts</span><button className="button primary" onClick={applyPlan} disabled={applying||!plan.some(p=>!p.conflict)}>{applying?<LoaderCircle className="spin" size={16}/>:<Check size={16}/>} Approve & move files</button></div></section>}
+          <div className="workspace-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> FILE WORKSPACE</div><h1>{folder ? "Review your files." : "Choose a folder."}</h1><p>{folder ? "Select files, review destinations, then approve the moves." : "Choose a folder to scan its top-level files. Scanning is read-only."}</p></div><button className="button primary" onClick={chooseFolder}><FolderOpen size={16}/> {folder ? "Change folder" : "Choose folder"}</button></div><div className="workspace-stats"><span><strong>{files.length.toLocaleString()}</strong> files</span><span><strong>{fmtSize(totalSize)}</strong> total size</span><span><strong>{eligibleFiles.length.toLocaleString()}</strong> match rules</span><span><strong>{extCount}</strong> file types</span></div>          <section className="panel folder-panel"><div className="panel-heading"><div><div className="section-kicker">GET STARTED</div><h2>Choose your workspace</h2><p>Pick a folder to scan. Nothing moves until you review and approve a plan.</p></div><div className="step-pill"><span>01</span> SCAN & REVIEW</div></div><div className="folder-picker"><div className="folder-picker-icon"><FolderOpen size={23}/></div><div className="folder-info"><strong>{folder?folder.split(/[\\\\/]/).filter(Boolean).pop():"No folder selected yet"}</strong><span title={folder}>{folder||"Choose a folder on your computer to get started"}</span></div>{folder&&<div className="folder-controls"><button className="button secondary small" onClick={()=>scan(folder,true)} disabled={loading}><RefreshCw size={14}/> Rescan</button><button className={watching?"button secondary small watching":"button secondary small"} onClick={toggleWatching} disabled={loading}><ShieldCheck size={14}/>{watching?"Stop monitoring":"Monitor folder"}</button></div>}</div>{folder&&<div className="workspace-meta"><span>{files.length} files</span><span>{fmtSize(totalSize)}</span><span>{eligibleFiles.length} match rules</span><span>{lastScanAt ? "Scanned "+new Date(lastScanAt).toLocaleTimeString() : "Not scanned yet"}</span></div>}{watching&&<div className="monitor-status"><span className="live-dot"/> Monitoring is on. Changes refresh the list only; new files remain unselected.{lastFolderChangeAt ? " Last change "+new Date(lastFolderChangeAt).toLocaleTimeString()+"." : ""}</div>}          {notice&&<div className={`notice ${notice.kind}`}><span>{notice.kind==="success"?<Check size={15}/>:notice.kind==="error"?<X size={15}/>:<Sparkles size={15}/>}</span>{notice.text}<button onClick={()=>setNotice(null)}><X size={14}/></button></div>}
+          {files.length>0&&<><section className="selection-panel"><div><strong>{selected.length} selected</strong><span>{eligibleFiles.length} files match saved rules · {files.length-eligibleFiles.length} stay in place</span></div><div className="selection-actions"><button className="text-action" onClick={selectVisibleEligible} disabled={!visibleEligible.length}>Select visible eligible</button><button className="text-action" onClick={invertVisibleEligible} disabled={!visibleEligible.length}>Invert visible</button><button className="text-action" onClick={()=>setSelected([])} disabled={!selected.length}>Clear selection</button><button className="button primary small" onClick={makePlan} disabled={loading||!selected.length}>Review {selected.length} selected <ArrowLeftRight size={14}/></button></div></section><section className="panel file-panel"><div className="file-heading"><div><h2>Files in this folder <span className="count-badge">{filtered.length}</span></h2><p>Unmatched extensions are shown but cannot be moved with current rules.</p></div><div className="file-filters"><div className="searchbox"><Search size={14}/><input value={query} onChange={e=>{setQuery(e.target.value);setVisibleFileCount(100);}} placeholder="Search files"/></div><select aria-label="Filter by category" value={categoryFilter} onChange={e=>{setCategoryFilter(e.target.value);setVisibleFileCount(100);}}><option value="all">All categories</option>{rules.map(rule=><option key={rule.name} value={rule.name}>{rule.name}</option>)}<option value="Unmatched">Unmatched</option></select></div></div><div className="file-list"><div className="file-list-head"><span>NAME</span><span>TYPE</span><span>SIZE</span><span>DESTINATION</span><span>SELECT</span></div>{visibleFiles.map(f=>{const Icon=iconFor(f.extension);const rule=ruleForExtension(f.extension);return <div className="file-row" key={f.path}><div className="file-name"><span className="file-type-icon"><Icon size={16}/></span><span><strong title={f.name}>{f.name}</strong><small>{f.extension?"."+f.extension:"No extension"}</small></span></div><span className="file-type-label">{f.extension?f.extension.toUpperCase():"—"}</span><span className="file-size">{fmtSize(f.size)}</span><span className={rule?"destination-label":"destination-label unmatched"}>{rule?rule.name:"Stays here"}</span><input type="checkbox" aria-label={"Select "+f.name} disabled={!rule} checked={selected.includes(f.path)} onChange={e=>setSelected(current=>e.target.checked?[...current,f.path]:current.filter(p=>p!==f.path))}/></div>})}{filtered.length>visibleFileCount&&<div className="list-more"><span>Showing {Math.min(visibleFileCount,filtered.length)} of {filtered.length}</span><button className="button secondary small" onClick={()=>setVisibleFileCount(count=>count+100)}>Show 100 more</button></div>}{!filtered.length&&<div className="empty-state"><strong>No matching files</strong><p>Try a different search or category filter.</p></div>}</div></section></>}{showPlan&&<section className="panel plan-panel"><div className="file-heading"><div><div className="section-kicker">FINAL REVIEW</div><h2>Review proposed moves</h2><p>Uncheck files to leave them where they are. Conflicts cannot be approved.</p></div><button className="icon-button" onClick={()=>setShowPlan(false)}><X size={17}/></button></div><div className="review-summary"><span><strong>{safePlanCount}</strong> ready to move</span><span><strong>{conflictCount}</strong> conflicts</span><span><strong>{plan.length-conflictCount-safePlanCount}</strong> unchecked</span></div>{grouped.map(g=><div className="plan-group" key={g.category}><div className="group-title"><Folder size={15}/>{g.category}<span>{g.items.length} files</span></div>{g.items.map(p=><label className={p.conflict?"plan-row conflict":"plan-row"} key={p.source}><input type="checkbox" disabled={p.conflict} checked={!p.conflict&&planSelected.includes(p.source)} onChange={e=>togglePlanItem(p.source,e.target.checked)}/><span className="plan-file"><strong>{p.file_name}</strong><small>{fmtSize(p.size)}</small></span><span className="plan-path"><small>FROM</small>{p.source}</span><ArrowLeftRight size={14}/><span className="plan-path"><small>TO</small>{p.destination}</span>{p.conflict&&<small className="conflict-label">Already exists</small>}</label>)}</div>)}<div className="plan-footer"><span>{safePlanCount} file(s) will move after confirmation.</span><button className="button primary" onClick={applyPlan} disabled={applying||!safePlanCount}>{applying?<LoaderCircle className="spin" size={16}/>:<Check size={16}/>} Confirm and move</button></div></section>}
         </>}
         {tab==="rules"&&<><div className="page-heading"><div className="eyebrow"><span className="eyebrow-line"/> MAKE IT YOURS</div><h1>Simple rules.<br/><em>Neat results.</em></h1><p>Choose the extensions that belong in each folder. Changes stay local and are used after you save.</p></div>
           <section className="panel rules-panel">
