@@ -86,7 +86,7 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
         let name = rule.name.trim();
         if name.is_empty()
             || name.len() > 32
-            || name != rule.name
+            || name != rule.name.as_str()
             || name.eq_ignore_ascii_case("Other")
             || reserved_names.iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
             || !name
@@ -373,16 +373,19 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
             return Err("The source is no longer directly inside the selected folder.".into());
         }
 
-        let file_name = source.file_name().ok_or("Invalid source filename")?;
+        let file_name = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or("The source filename is not valid UTF-8")?;
         let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
         let category = category_for(extension, &rules)
             .ok_or("The file extension no longer matches an enabled organizing rule")?;
-        if category != item.category || file_name != item.file_name.as_str() {
+        if category != item.category.as_str() || file_name != item.file_name.as_str() {
             return Err("The proposed move no longer matches the current organizing rules.".into());
         }
 
         let expected_destination = root.join(category).join(file_name);
-        if Path::new(&item.destination) != expected_destination {
+        if Path::new(&item.destination) != expected_destination.as_path() {
             return Err("The proposed destination failed safety validation.".into());
         }
         if !destinations.insert(expected_destination.clone()) {
