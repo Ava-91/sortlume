@@ -135,11 +135,11 @@ fn ensure_default_rules(db: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    for (index, rule) in default_rules().iter().enumerate() {
+    for rule in default_rules() {
         let encoded = serde_json::to_string(&rule.extensions).map_err(|error| error.to_string())?;
         db.execute(
             "INSERT INTO organizing_rules (name, extensions, priority) VALUES (?1, ?2, ?3)",
-            rusqlite::params![rule.name, encoded, index as i32],
+            rusqlite::params![rule.name, encoded, rule.priority],
         )
         .map_err(|error| error.to_string())?;
     }
