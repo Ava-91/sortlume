@@ -1,0 +1,611 @@
+use crate::AppState;
+use chrono::Utc;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+use tauri::State;
+
+#[derive(Debug, Serialize)]
+pub struct FileEntry {
+    name: String,
+    path: String,
+    extension: String,
+    size: u64,
+    modified: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScanResult {
+    folder: String,
+    files: Vec<FileEntry>,
+    total_size: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PlannedMove {
+    root: String,
+    source: String,
+    destination: String,
+    file_name: String,
+    category: String,
+    size: u64,
+    conflict: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Operation {
+    id: i64,
+    source: String,
+    destination: String,
+    file_name: String,
+    status: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizingRule {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub priority: i32,
+}
+
+fn default_rules() -> Vec<OrganizingRule> {
+    vec![
+        OrganizingRule { name: "Documents".into(), extensions: ["pdf", "doc", "docx", "txt", "md", "rtf", "odt"].into_iter().map(String::from).collect(), priority: 10 },
+        OrganizingRule { name: "Images".into(), extensions: ["jpg", "jpeg", "png", "gif", "webp", "svg", "heic", "bmp", "tif", "tiff"].into_iter().map(String::from).collect(), priority: 20 },
+        OrganizingRule { name: "Videos".into(), extensions: ["mp4", "mov", "mkv", "avi", "webm", "wmv"].into_iter().map(String::from).collect(), priority: 30 },
+        OrganizingRule { name: "Audio".into(), extensions: ["mp3", "wav", "flac", "m4a", "ogg", "aac"].into_iter().map(String::from).collect(), priority: 40 },
+        OrganizingRule { name: "Archives".into(), extensions: ["zip", "rar", "7z", "tar", "gz", "bz2"].into_iter().map(String::from).collect(), priority: 50 },
+        OrganizingRule { name: "Applications".into(), extensions: ["exe", "msi", "msix"].into_iter().map(String::from).collect(), priority: 60 },
+    ]
+}
+
+fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
+    if rules.is_empty() {
+        return Err("Keep at least one organizing category.".into());
+    }
+    if rules.len() > 40 {
+        return Err("You can create up to 40 organizing categories.".into());
+    }
+
+    let reserved_names = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let mut names = HashSet::new();
+
+    for rule in rules {
+        if !(0..=1000).contains(&rule.priority) {
+            return Err("Rule priority must be between 0 and 1000.".into());
+        }
+        let name = rule.name.trim();
+        if name.is_empty()
+            || name.len() > 32
+            || name != rule.name.as_str()
+            || name.eq_ignore_ascii_case("Other")
+            || reserved_names.iter().any(|reserved| name.eq_ignore_ascii_case(reserved))
+            || !name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || matches!(character, ' ' | '-' | '_'))
+        {
+            return Err(
+                "Category names must use 1–32 safe letters, numbers, spaces, hyphens, or underscores. Other and Windows device names are reserved."
+                    .into(),
+            );
+        }
+
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("Duplicate category name: {name}"));
+        }
+        if rule.extensions.is_empty() || rule.extensions.len() > 80 {
+            return Err(format!("Category {name} needs between 1 and 80 extensions."));
+        }
+
+        let mut rule_extensions = HashSet::new();
+        for extension in &rule.extensions {
+            let normalized = extension
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if normalized.is_empty()
+                || normalized.len() > 12
+                || !normalized.chars().all(|character| character.is_ascii_alphanumeric())
+            {
+                return Err(format!("Invalid extension in category {name}: {extension}"));
+            }
+            if !rule_extensions.insert(normalized.clone()) {
+                return Err(format!("The extension .{normalized} appears more than once in category {name}."));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_default_rules(db: &Connection) -> Result<(), String> {
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM organizing_rules", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if count > 0 {
+        return Ok(());
+    }
+
+    for rule in default_rules() {
+        let encoded = serde_json::to_string(&rule.extensions).map_err(|error| error.to_string())?;
+        db.execute(
+            "INSERT INTO organizing_rules (name, extensions, priority) VALUES (?1, ?2, ?3)",
+            rusqlite::params![rule.name, encoded, rule.priority],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_rules_from_db(db: &Connection) -> Result<Vec<OrganizingRule>, String> {
+    let mut statement = db
+        .prepare("SELECT name, extensions, priority FROM organizing_rules ORDER BY priority, id")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            let encoded: String = row.get(1)?;
+            let extensions = serde_json::from_str::<Vec<String>>(&encoded).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            Ok(OrganizingRule {
+                name: row.get(0)?,
+                extensions,
+                priority: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn list_organizing_rules(state: State<'_, AppState>) -> Result<Vec<OrganizingRule>, String> {
+    let db = state.db.lock().map_err(|_| "Rules database is unavailable")?;
+    ensure_default_rules(&db)?;
+    read_rules_from_db(&db)
+}
+
+#[tauri::command]
+pub fn save_organizing_rules(
+    rules: Vec<OrganizingRule>,
+    state: State<'_, AppState>,
+) -> Result<Vec<OrganizingRule>, String> {
+    validate_rules(&rules)?;
+    let mut db = state.db.lock().map_err(|_| "Rules database is unavailable")?;
+    let transaction = db.transaction().map_err(|error| error.to_string())?;
+    transaction
+        .execute("DELETE FROM organizing_rules", [])
+        .map_err(|error| error.to_string())?;
+
+    for rule in &rules {
+        let extensions = rule
+            .extensions
+            .iter()
+            .map(|extension| extension.trim().trim_start_matches('.').to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_string(&extensions).map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO organizing_rules (name, extensions, priority) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rule.name, encoded, rule.priority],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+
+    transaction.commit().map_err(|error| error.to_string())?;
+    read_rules_from_db(&db)
+}
+
+fn category_for<'a>(extension: &str, rules: &'a [OrganizingRule]) -> Option<&'a str> {
+    rules
+        .iter()
+        .filter(|rule| {
+            rule.extensions.iter().any(|candidate| {
+                candidate
+                    .trim()
+                    .trim_start_matches('.')
+                    .eq_ignore_ascii_case(extension)
+            })
+        })
+        .min_by_key(|rule| rule.priority)
+        .map(|rule| rule.name.as_str())
+}
+
+fn is_inside_root(root: &Path, candidate: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
+fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+        let attributes = metadata.file_attributes();
+        attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+fn canonical_folder(path: &str) -> Result<PathBuf, String> {
+    let root = Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("Cannot open selected folder: {error}"))?;
+    if !root.is_dir() {
+        return Err("The selected path is not a folder.".into());
+    }
+    Ok(root)
+}
+
+#[tauri::command]
+pub fn scan_directory(path: String) -> Result<ScanResult, String> {
+    let root = canonical_folder(&path)?;
+    let entries = fs::read_dir(&root).map_err(|error| format!("Cannot read folder: {error}"))?;
+    let mut files = Vec::new();
+    let mut total_size = 0u64;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+            continue;
+        }
+
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if is_hidden_or_system(&metadata) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_string();
+        let lower_name = name.to_ascii_lowercase();
+        if name.is_empty()
+            || name.starts_with('.')
+            || lower_name == "desktop.ini"
+            || [".crdownload", ".part", ".tmp", ".download"]
+                .iter()
+                .any(|suffix| lower_name.ends_with(suffix))
+        {
+            continue;
+        }
+
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let size = metadata.len();
+        total_size = total_size.saturating_add(size);
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+
+        files.push(FileEntry {
+            name,
+            path: path.to_string_lossy().to_string(),
+            extension,
+            size,
+            modified,
+        });
+    }
+
+    files.sort_by_key(|file| file.name.to_lowercase());
+    Ok(ScanResult {
+        folder: root.to_string_lossy().to_string(),
+        files,
+        total_size,
+    })
+}
+
+#[tauri::command]
+pub fn preview_organize(
+    path: String,
+    selected_paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<PlannedMove>, String> {
+    let root = canonical_folder(&path)?;
+    let rules = {
+        let db = state.db.lock().map_err(|_| "Rules database is unavailable")?;
+        ensure_default_rules(&db)?;
+        read_rules_from_db(&db)?
+    };
+
+    let mut plan = Vec::new();
+    for raw_path in selected_paths {
+        let source = match PathBuf::from(&raw_path).canonicalize() {
+            Ok(source) => source,
+            Err(_) => continue,
+        };
+        if !is_inside_root(&root, &source) || !source.is_file() || source.parent() != Some(root.as_path()) {
+            continue;
+        }
+
+        let file_name = match source.file_name().and_then(|value| value.to_str()) {
+            Some(name) => name.to_string(),
+            None => continue,
+        };
+        let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
+        let category = match category_for(extension, &rules) {
+            Some(category) => category.to_string(),
+            None => continue,
+        };
+        let destination = root.join(&category).join(&file_name);
+        let conflict = destination.exists();
+
+        plan.push(PlannedMove {
+            root: root.to_string_lossy().to_string(),
+            source: source.to_string_lossy().to_string(),
+            destination: destination.to_string_lossy().to_string(),
+            file_name,
+            category,
+            size: fs::metadata(&source).map(|metadata| metadata.len()).unwrap_or(0),
+            conflict,
+        });
+    }
+    Ok(plan)
+}
+
+#[tauri::command]
+pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Result<usize, String> {
+    let rules = {
+        let db = state.db.lock().map_err(|_| "Rules database is unavailable")?;
+        ensure_default_rules(&db)?;
+        read_rules_from_db(&db)?
+    };
+
+    let mut validated = Vec::new();
+    let mut destinations = HashSet::new();
+    for item in moves {
+        if item.conflict {
+            continue;
+        }
+        let root = canonical_folder(&item.root)?;
+        let source = PathBuf::from(&item.source)
+            .canonicalize()
+            .map_err(|error| format!("Source is no longer available: {error}"))?;
+        if !source.is_file() || source.parent() != Some(root.as_path()) {
+            return Err("The source is no longer directly inside the selected folder.".into());
+        }
+
+        let file_name = source
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or("The source filename is not valid UTF-8")?;
+        let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
+        let category = category_for(extension, &rules)
+            .ok_or("The file extension no longer matches an enabled organizing rule")?;
+        if category != item.category.as_str() || file_name != item.file_name.as_str() {
+            return Err("The proposed move no longer matches the current organizing rules.".into());
+        }
+
+        let expected_destination = root.join(category).join(file_name);
+        if Path::new(&item.destination) != expected_destination.as_path() {
+            return Err("The proposed destination failed safety validation.".into());
+        }
+        if !destinations.insert(expected_destination.clone()) {
+            return Err("The selected files contain duplicate destinations.".into());
+        }
+        if expected_destination.exists() {
+            return Err(format!(
+                "Destination already exists; it was not overwritten: {}",
+                expected_destination.display()
+            ));
+        }
+
+        validated.push((root, source, expected_destination, item.file_name));
+    }
+
+    let mut completed = 0usize;
+    for (root, source, proposed_destination, file_name) in validated {
+        let parent = proposed_destination
+            .parent()
+            .ok_or("Destination has no parent folder")?;
+        fs::create_dir_all(parent).map_err(|error| format!("Cannot create destination folder: {error}"))?;
+        let canonical_parent = parent
+            .canonicalize()
+            .map_err(|error| format!("Cannot validate destination folder: {error}"))?;
+        if !canonical_parent.starts_with(&root) {
+            return Err("The destination folder resolves outside the selected folder.".into());
+        }
+        let destination = canonical_parent.join(
+            proposed_destination
+                .file_name()
+                .ok_or("Destination has no filename")?,
+        );
+        if destination.exists() {
+            return Err(format!(
+                "Destination appeared during the operation; it was not overwritten: {}",
+                destination.display()
+            ));
+        }
+
+        fs::rename(&source, &destination)
+            .map_err(|error| format!("Could not move {file_name}: {error}"))?;
+
+        let journal_result = match state.db.lock() {
+            Ok(db) => db.execute(
+                "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'moved',?4)",
+                rusqlite::params![
+                    source.to_string_lossy().to_string(),
+                    destination.to_string_lossy().to_string(),
+                    file_name,
+                    Utc::now().to_rfc3339()
+                ],
+            ),
+            Err(_) => {
+                return match fs::rename(&destination, &source) {
+                    Ok(()) => Err("History database was unavailable; the file move was rolled back.".into()),
+                    Err(rollback_error) => Err(format!(
+                        "History database was unavailable and the file could not be restored. It remains at {}: {rollback_error}",
+                        destination.display()
+                    )),
+                };
+            }
+        };
+        if let Err(error) = journal_result {
+            return match fs::rename(&destination, &source) {
+                Ok(()) => Err(format!("Could not save operation history; the move was rolled back: {error}")),
+                Err(rollback_error) => Err(format!(
+                    "Could not save operation history ({error}) and could not restore the file. It remains at {}: {rollback_error}",
+                    destination.display()
+                )),
+            };
+        }
+        completed += 1;
+    }
+
+    Ok(completed)
+}
+
+#[tauri::command]
+pub fn get_history(state: State<'_, AppState>) -> Result<Vec<Operation>, String> {
+    let db = state.db.lock().map_err(|_| "History database is unavailable")?;
+    let mut statement = db
+        .prepare("SELECT id,source,destination,file_name,status,created_at FROM operations ORDER BY id DESC LIMIT 300")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(Operation {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                destination: row.get(2)?,
+                file_name: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "History database is unavailable")?;
+    let (source, destination, status): (String, String, String) = db
+        .query_row(
+            "SELECT source,destination,status FROM operations WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("Operation not found: {error}"))?;
+
+    if status != "moved" {
+        return Err("This operation has already been undone.".into());
+    }
+    let source_path = PathBuf::from(&source);
+    let destination_path = PathBuf::from(&destination)
+        .canonicalize()
+        .map_err(|error| format!("Moved file is no longer available: {error}"))?;
+    if !destination_path.is_file() {
+        return Err("The moved item is not a regular file.".into());
+    }
+    if source_path.exists() {
+        return Err("The original location already contains a file; undo will not overwrite it.".into());
+    }
+    let original_parent = source_path.parent().ok_or("Invalid original path")?;
+    let canonical_original_parent = original_parent
+        .canonicalize()
+        .map_err(|error| format!("Original folder is unavailable: {error}"))?;
+    let destination_parent = destination_path.parent().ok_or("Invalid destination path")?;
+    if !destination_parent.starts_with(&canonical_original_parent) {
+        return Err("The recorded paths failed safety validation.".into());
+    }
+
+    fs::rename(&destination_path, &source_path)
+        .map_err(|error| format!("Could not restore file: {error}"))?;
+    if let Err(error) = db.execute("UPDATE operations SET status='undone' WHERE id=?1", [id]) {
+        return match fs::rename(&source_path, &destination_path) {
+            Ok(()) => Err(format!("Undo was rolled back because history could not be updated: {error}")),
+            Err(rollback_error) => Err(format!(
+                "History could not be updated ({error}) and the file could not be moved back to its organized location. It remains at {}: {rollback_error}",
+                source_path.display()
+            )),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_extensions_map_to_expected_folders() {
+        let rules = default_rules();
+        assert_eq!(category_for("pdf", &rules), Some("Documents"));
+        assert_eq!(category_for("JPG", &rules), Some("Images"));
+        assert_eq!(category_for("mp4", &rules), Some("Videos"));
+        assert_eq!(category_for("zip", &rules), Some("Archives"));
+        assert_eq!(category_for("mp3", &rules), Some("Audio"));
+        assert_eq!(category_for("exe", &rules), Some("Applications"));
+        assert_eq!(category_for("unknown", &rules), None);
+    }
+
+    #[test]
+    fn rule_priority_selects_the_lowest_numbered_matching_category() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into()],
+                priority: 30,
+            },
+            OrganizingRule {
+                name: "School".into(),
+                extensions: vec!["PDF".into()],
+                priority: 5,
+            },
+        ];
+        assert!(validate_rules(&rules).is_ok());
+        assert_eq!(category_for("pdf", &rules), Some("School"));
+    }
+
+    #[test]
+    fn rule_validation_rejects_unsafe_names_and_duplicate_extensions_in_one_rule() {
+        let unsafe_rule = vec![OrganizingRule {
+            name: "../outside".into(),
+            extensions: vec!["pdf".into()],
+            priority: 0,
+        }];
+        assert!(validate_rules(&unsafe_rule).is_err());
+
+        let duplicate_in_same_rule = vec![OrganizingRule {
+            name: "Documents".into(),
+            extensions: vec!["pdf".into(), "PDF".into()],
+            priority: 0,
+        }];
+        assert!(validate_rules(&duplicate_in_same_rule).is_err());
+    }
+
+    #[test]
+    fn root_containment_rejects_sibling_paths() {
+        let root = Path::new("C:/Users/test/Downloads");
+        assert!(is_inside_root(root, &root.join("file.pdf")));
+        assert!(!is_inside_root(root, Path::new("C:/Users/test/Downloads-old/file.pdf")));
+    }
+}
