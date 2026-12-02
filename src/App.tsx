@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeftRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, HardDrive, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Undo2, Video, X } from "lucide-react";
+import { ArrowLeftRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Undo2, Video, X } from "lucide-react";
 import type { FileEntry, Operation, PlannedMove, ScanResult } from "./types";
 
 type Tab = "overview" | "rules" | "history";
