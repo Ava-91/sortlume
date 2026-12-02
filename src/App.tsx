@@ -204,7 +204,7 @@ export default function App() {
         </>}
         {tab==="rules"&&<><div className="page-heading"><div className="eyebrow"><span className="eyebrow-line"/> MAKE IT YOURS</div><h1>Simple rules.<br/><em>Neat results.</em></h1><p>Choose the extensions that belong in each folder. Changes stay local and are used after you save.</p></div>
           <section className="panel rules-panel">
-            <div className="panel-heading"><div><div className="section-kicker">YOUR DESTINATIONS</div><h2>Organizing categories</h2><p>Extensions are matched without case sensitivity. An extension can belong to only one category.</p></div><button className="button primary small" onClick={saveRules} disabled={loading}><Check size={14}/> Save rules</button></div>
+            <div className="panel-heading"><div><div className="section-kicker">YOUR DESTINATIONS</div><h2>Organizing categories</h2><p>Extensions are matched without case sensitivity. If more than one category matches, the lowest priority number wins.</p></div><button className="button primary small" onClick={saveRules} disabled={loading}><Check size={14}/> Save rules</button></div>
             {rules.map((rule,index)=>{
               const Icon = rule.name.toLowerCase().includes("image") ? Image : rule.name.toLowerCase().includes("video") ? Video : rule.name.toLowerCase().includes("audio") ? Music2 : rule.name.toLowerCase().includes("archive") ? FileArchive : rule.name.toLowerCase().includes("document") ? FileText : Folder;
               return <div className="editable-rule" key={index}>
