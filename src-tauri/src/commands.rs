@@ -66,6 +66,9 @@ fn default_rules() -> Vec<OrganizingRule> {
 }
 
 fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
+    if rules.is_empty() {
+        return Err("Keep at least one organizing category.".into());
+    }
     if rules.len() > 40 {
         return Err("You can create up to 40 organizing categories.".into());
     }
@@ -78,6 +81,9 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
     let mut extensions = HashSet::new();
 
     for rule in rules {
+        if !(0..=1000).contains(&rule.priority) {
+            return Err("Rule priority must be between 0 and 1000.".into());
+        }
         let name = rule.name.trim();
         if name.is_empty()
             || name.len() > 32
@@ -184,7 +190,7 @@ pub fn save_organizing_rules(
         .execute("DELETE FROM organizing_rules", [])
         .map_err(|error| error.to_string())?;
 
-    for (index, rule) in rules.iter().enumerate() {
+    for rule in &rules {
         let extensions = rule
             .extensions
             .iter()
@@ -194,7 +200,7 @@ pub fn save_organizing_rules(
         transaction
             .execute(
                 "INSERT INTO organizing_rules (name, extensions, priority) VALUES (?1, ?2, ?3)",
-                rusqlite::params![rule.name, encoded, index as i32],
+                rusqlite::params![rule.name, encoded, rule.priority],
             )
             .map_err(|error| error.to_string())?;
     }
