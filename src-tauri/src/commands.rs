@@ -78,7 +78,6 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let mut names = HashSet::new();
-    let mut extensions = HashSet::new();
 
     for rule in rules {
         if !(0..=1000).contains(&rule.priority) {
@@ -107,6 +106,7 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
             return Err(format!("Category {name} needs between 1 and 80 extensions."));
         }
 
+        let mut rule_extensions = HashSet::new();
         for extension in &rule.extensions {
             let normalized = extension
                 .trim()
@@ -118,8 +118,8 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
             {
                 return Err(format!("Invalid extension in category {name}: {extension}"));
             }
-            if !extensions.insert(normalized.clone()) {
-                return Err(format!("The extension .{normalized} appears in more than one category."));
+            if !rule_extensions.insert(normalized.clone()) {
+                return Err(format!("The extension .{normalized} appears more than once in category {name}."));
             }
         }
     }
@@ -212,7 +212,7 @@ pub fn save_organizing_rules(
 fn category_for<'a>(extension: &str, rules: &'a [OrganizingRule]) -> Option<&'a str> {
     rules
         .iter()
-        .find(|rule| {
+        .filter(|rule| {
             rule.extensions.iter().any(|candidate| {
                 candidate
                     .trim()
@@ -220,6 +220,7 @@ fn category_for<'a>(extension: &str, rules: &'a [OrganizingRule]) -> Option<&'a 
                     .eq_ignore_ascii_case(extension)
             })
         })
+        .min_by_key(|rule| rule.priority)
         .map(|rule| rule.name.as_str())
 }
 
@@ -526,27 +527,38 @@ mod tests {
     }
 
     #[test]
-    fn rule_validation_rejects_duplicate_extensions_and_unsafe_names() {
-        let duplicates = vec![
+    fn rule_priority_selects_the_lowest_numbered_matching_category() {
+        let rules = vec![
             OrganizingRule {
-                name: "One".into(),
+                name: "Documents".into(),
                 extensions: vec!["pdf".into()],
-                priority: 0,
+                priority: 30,
             },
             OrganizingRule {
-                name: "Two".into(),
+                name: "School".into(),
                 extensions: vec!["PDF".into()],
-                priority: 1,
+                priority: 5,
             },
         ];
-        assert!(validate_rules(&duplicates).is_err());
+        assert!(validate_rules(&rules).is_ok());
+        assert_eq!(category_for("pdf", &rules), Some("School"));
+    }
 
+    #[test]
+    fn rule_validation_rejects_unsafe_names_and_duplicate_extensions_in_one_rule() {
         let unsafe_rule = vec![OrganizingRule {
             name: "../outside".into(),
             extensions: vec!["pdf".into()],
             priority: 0,
         }];
         assert!(validate_rules(&unsafe_rule).is_err());
+
+        let duplicate_in_same_rule = vec![OrganizingRule {
+            name: "Documents".into(),
+            extensions: vec!["pdf".into(), "PDF".into()],
+            priority: 0,
+        }];
+        assert!(validate_rules(&duplicate_in_same_rule).is_err());
     }
 
     #[test]
