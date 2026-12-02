@@ -228,6 +228,23 @@ fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
 }
 
+fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+        let attributes = metadata.file_attributes();
+        return attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
 fn canonical_folder(path: &str) -> Result<PathBuf, String> {
     let root = Path::new(path)
         .canonicalize()
@@ -256,6 +273,9 @@ pub fn scan_directory(path: String) -> Result<ScanResult, String> {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
+        if is_hidden_or_system(&metadata) {
+            continue;
+        }
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
