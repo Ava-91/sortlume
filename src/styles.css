@@ -19,3 +19,5 @@
   .add-rule-fields { grid-template-columns:1fr; }
   .editable-rule { gap:8px; }
 }
+
+.list-more{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 2px;color:#858d7e;font-size:9px;border-top:1px solid #292e26}.list-more .button{flex-shrink:0}
