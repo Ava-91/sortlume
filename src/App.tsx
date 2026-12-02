@@ -247,6 +247,11 @@ export default function App() {
   const safePlanCount = plan.filter(item => !item.conflict && planSelected.includes(item.source)).length;
   const conflictCount = plan.filter(item => item.conflict).length;
 
+  useEffect(() => {
+    const eligiblePaths = new Set(eligibleFiles.map(file => file.path));
+    setSelected(current => current.filter(path => eligiblePaths.has(path)));
+  }, [files, rules]);
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Sparkles size={19}/></div><div><strong>sortlume</strong><span>FILE ORGANIZER</span></div></div>
