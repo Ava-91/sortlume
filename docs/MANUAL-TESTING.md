@@ -14,21 +14,39 @@ Create a temporary folder with:
 - `unfinished.pdf.crdownload`
 - A subfolder containing another PDF
 
-## Expected behavior
+## Scan and move preview
 
-1. Scan the fixture. The five recognized files and the unknown file should be visible; the incomplete download and nested file should not be scanned.
-2. Select all visible files and preview. Only the five recognized file types should be proposed for moves.
-3. Before approving, create a destination folder and a same-named file inside it. Preview again; the conflicting item must be marked and must not overwrite that file.
-4. Approve the remaining moves. Confirm each recognized file is in its category folder and the unknown file remains in place.
-5. Open Activity history. Confirm every completed move has a journal entry.
-6. Undo one move. Confirm the file returns to its original location and its history status changes to `undone`.
-7. Put a new file at the original location before attempting another undo. Undo must refuse rather than overwrite it.
-8. Close and reopen the app. Confirm the SQLite history remains available.
+1. Scan the fixture. The six ordinary top-level files should be visible; the incomplete download and nested file should not be scanned.
+2. Confirm no file is selected automatically after the scan.
+3. Select the recognized files and preview. The unknown file should stay in place and the five known types should be proposed for moves.
+4. Before approving, create a same-named file in one of the proposed destination folders. Preview again; that item must be shown as a conflict and must not overwrite the existing file.
+5. Approve the remaining moves. Confirm each recognized file is in its category folder and the conflicting / unknown file remains in place.
+6. Open Activity history. Confirm every completed move has a journal entry.
+7. Undo one move. Confirm the file returns to its original location and its history status changes to `undone`.
+8. Put another file at the original location before attempting a second undo. Undo must refuse rather than overwrite it.
+9. Close and reopen the app. Confirm the SQLite history and saved rules remain available.
+
+## Custom rules
+
+1. Open Organization rules and change the Documents category name to `School`.
+2. Save the rules, rescan the fixture, select `report.pdf`, and preview. Its destination should now be the `School` folder.
+3. Try assigning `pdf` to a second category. Saving must be rejected because an extension can only belong to one category.
+4. Try a category name containing a slash, a trailing space, or a Windows reserved device name such as `CON`. Saving must be rejected.
+5. Remove a category and save. Its previous extension types should remain in the folder until a valid new category is configured; they must never be silently moved while editing rules.
+
+## Folder monitoring
+
+1. Select the disposable fixture folder and turn on Monitor folder.
+2. Create a new `incoming.pdf` file in that folder.
+3. Wait for the preview to refresh. The new file should appear unselected.
+4. Confirm no files move automatically.
+5. Turn monitoring off and confirm later changes no longer refresh the preview.
+6. Change to a different folder while monitoring is enabled. Confirm the previous watcher is stopped.
 
 ## Release gate
 
 - [ ] Frontend typecheck and production build pass.
-- [ ] Rust tests pass on Windows.
+- [ ] Rust tests and clippy pass on Windows.
 - [ ] Manual checks above pass on Windows 10/11.
 - [ ] Verify no files are overwritten and no unapproved moves occur.
 - [ ] Test with copies and backups before using real folders.
