@@ -200,7 +200,6 @@ pub fn save_organizing_rules(
     }
 
     transaction.commit().map_err(|error| error.to_string())?;
-    let db = state.db.lock().map_err(|_| "Rules database is unavailable")?;
     read_rules_from_db(&db)
 }
 
