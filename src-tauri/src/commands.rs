@@ -9,7 +9,7 @@ pub struct FileEntry { name: String, path: String, extension: String, size: u64,
 #[derive(Debug, Serialize)]
 pub struct ScanResult { folder: String, files: Vec<FileEntry>, total_size: u64 }
 #[derive(Debug, Serialize, Deserialize)]
-pub struct PlannedMove { source: String, destination: String, file_name: String, category: String, size: u64, conflict: bool }
+pub struct PlannedMove { root: String, source: String, destination: String, file_name: String, category: String, size: u64, conflict: bool }
 #[derive(Debug, Serialize)]
 pub struct Operation { id: i64, source: String, destination: String, file_name: String, status: String, created_at: String }
 
@@ -61,10 +61,11 @@ pub fn preview_organize(path: String, selected_paths: Vec<String>) -> Result<Vec
         let file_name = match canonical.file_name().and_then(|n| n.to_str()) { Some(n) => n.to_string(), None => continue };
         let ext = canonical.extension().and_then(|e| e.to_str()).unwrap_or("");
         let category = category_for(ext);
+        if category == "Other" { continue; }
         let destination_dir = root.join(category);
         let destination = destination_dir.join(&file_name);
         let conflict = destination.exists() || category == "Other";
-        plan.push(PlannedMove { source: canonical.to_string_lossy().to_string(), destination: destination.to_string_lossy().to_string(), file_name, category: category.to_string(), size: fs::metadata(&canonical).map(|m|m.len()).unwrap_or(0), conflict });
+        plan.push(PlannedMove { root: root.to_string_lossy().to_string(), source: canonical.to_string_lossy().to_string(), destination: destination.to_string_lossy().to_string(), file_name, category: category.to_string(), size: fs::metadata(&canonical).map(|m|m.len()).unwrap_or(0), conflict });
     }
     Ok(plan)
 }
@@ -77,10 +78,14 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
         let source = PathBuf::from(&item.source);
         let destination = PathBuf::from(&item.destination);
         if !source.is_file() || destination.exists() { continue; }
-        let parent = source.parent().ok_or("Invalid source path")?;
-        let expected_dir = parent.join(&item.category);
-        if destination.parent() != Some(expected_dir.as_path()) { return Err("The proposed destination failed safety validation.".into()); }
-        if item.category == "Other" { continue; }
+        let root = PathBuf::from(&item.root).canonicalize().map_err(|e| format!("Invalid selected folder: {e}"))?;
+        let source = source.canonicalize().map_err(|e| format!("Source is no longer available: {e}"))?;
+        let expected_category = category_for(source.extension().and_then(|e|e.to_str()).unwrap_or(""));
+        if expected_category == "Other" || expected_category != item.category { return Err("The proposed rule failed safety validation.".into()); }
+        if source.parent() != Some(root.as_path()) { return Err("The source is no longer directly inside the selected folder.".into()); }
+        let expected_dir = root.join(expected_category);
+        let expected_destination = expected_dir.join(source.file_name().ok_or("Invalid source filename")?);
+        if destination != expected_destination { return Err("The proposed destination failed safety validation.".into()); }
         fs::create_dir_all(&expected_dir).map_err(|e| format!("Cannot create destination folder: {e}"))?;
         // Re-check immediately before moving. Never replace an existing destination.
         if destination.exists() { continue; }
@@ -114,6 +119,8 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     if status != "moved" { return Err("This operation has already been undone.".into()); }
     let src = PathBuf::from(&source); let dst = PathBuf::from(&destination);
     if !dst.is_file() { return Err("Undo is unavailable because the moved file is no longer at its recorded destination.".into()); }
+    let recorded_name = src.file_name().ok_or("Invalid original filename")?;
+    if dst.file_name() != Some(recorded_name) { return Err("The recorded paths failed filename validation.".into()); }
     if src.exists() { return Err("Undo is unavailable because a file now occupies the original location.".into()); }
     let original_parent = src.parent().ok_or("Invalid original path")?;
     let dest_parent = dst.parent().ok_or("Invalid destination path")?;
