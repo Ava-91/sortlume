@@ -73,7 +73,7 @@ export default function App() {
         }
         await scan(picked, false);
       }
-    } catch (e) { if (!quiet) setNotice({kind:"error",text:String(e)}); else setNotice({kind:"error",text:"Folder refresh failed: "+String(e)}); }
+    } catch (e) { setNotice({kind:"error",text:String(e)}); }
   };
   const scan = useCallback(async (path = folder, preserveSelection = false, quiet = false) => {
     if (!path) return;
@@ -87,7 +87,7 @@ export default function App() {
       const availablePaths = new Set(result.files.map(file => file.path));
       setSelected(current => preserveSelection ? current.filter(item => availablePaths.has(item)) : []);
       if (!quiet) setNotice({kind:"success",text:`Found ${result.files.length} files · ${fmtSize(result.total_size)}`});
-    } catch (e) { setNotice({kind:"error",text:String(e)}); }
+    } catch (e) { if (!quiet) setNotice({kind:"error",text:String(e)}); else setNotice({kind:"error",text:"Folder refresh failed: "+String(e)}); }
     finally { setLoading(false); }
   }, [folder]);
 
