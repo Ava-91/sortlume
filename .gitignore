@@ -1,0 +1,18 @@
+# Node
+node_modules/
+dist/
+*.log
+npm-debug.log*
+# Rust / Tauri
+target/
+src-tauri/target/
+src-tauri/gen/schemas/
+# Local environment
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
