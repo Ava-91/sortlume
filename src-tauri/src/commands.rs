@@ -235,7 +235,7 @@ fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
         const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
         let attributes = metadata.file_attributes();
-        return attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0;
+        attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
     }
 
     #[cfg(not(windows))]
@@ -315,7 +315,7 @@ pub fn scan_directory(path: String) -> Result<ScanResult, String> {
         });
     }
 
-    files.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    files.sort_by_key(|file| file.name.to_lowercase());
     Ok(ScanResult {
         folder: root.to_string_lossy().to_string(),
         files,
