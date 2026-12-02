@@ -11,9 +11,9 @@ pub struct WatcherState {
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
-fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+fn database_path(app: &AppHandle) -> std::io::Result<PathBuf> {
+    let dir = app.path().app_data_dir().map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(&dir)?;
     Ok(dir.join("sortlume.sqlite3"))
 }
 
@@ -68,7 +68,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let path = database_path(app.handle()).map_err(std::io::Error::other)?;
+            let path = database_path(app.handle())?;
             let db = Connection::open(path)?;
             db.execute_batch(
                 "PRAGMA journal_mode=WAL;
