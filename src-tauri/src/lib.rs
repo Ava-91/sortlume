@@ -68,7 +68,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let path = database_path(app.handle())?;
+            let path = database_path(app.handle()).map_err(std::io::Error::other)?;
             let db = Connection::open(path)?;
             db.execute_batch(
                 "PRAGMA journal_mode=WAL;
