@@ -428,9 +428,8 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
         fs::rename(&source, &destination)
             .map_err(|error| format!("Could not move {file_name}: {error}"))?;
 
-        let journal_result = {
-            let db = state.db.lock().map_err(|_| "History database is unavailable")?;
-            db.execute(
+        let journal_result = match state.db.lock() {
+            Ok(db) => db.execute(
                 "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'moved',?4)",
                 rusqlite::params![
                     source.to_string_lossy().to_string(),
@@ -438,11 +437,25 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
                     file_name,
                     Utc::now().to_rfc3339()
                 ],
-            )
+            ),
+            Err(_) => {
+                return match fs::rename(&destination, &source) {
+                    Ok(()) => Err("History database was unavailable; the file move was rolled back.".into()),
+                    Err(rollback_error) => Err(format!(
+                        "History database was unavailable and the file could not be restored. It remains at {}: {rollback_error}",
+                        destination.display()
+                    )),
+                };
+            }
         };
         if let Err(error) = journal_result {
-            let _ = fs::rename(&destination, &source);
-            return Err(format!("Could not save operation history; the move was rolled back: {error}"));
+            return match fs::rename(&destination, &source) {
+                Ok(()) => Err(format!("Could not save operation history; the move was rolled back: {error}")),
+                Err(rollback_error) => Err(format!(
+                    "Could not save operation history ({error}) and could not restore the file. It remains at {}: {rollback_error}",
+                    destination.display()
+                )),
+            };
         }
         completed += 1;
     }
@@ -507,8 +520,13 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     fs::rename(&destination_path, &source_path)
         .map_err(|error| format!("Could not restore file: {error}"))?;
     if let Err(error) = db.execute("UPDATE operations SET status='undone' WHERE id=?1", [id]) {
-        let _ = fs::rename(&source_path, &destination_path);
-        return Err(format!("Undo was rolled back because history could not be updated: {error}"));
+        return match fs::rename(&source_path, &destination_path) {
+            Ok(()) => Err(format!("Undo was rolled back because history could not be updated: {error}")),
+            Err(rollback_error) => Err(format!(
+                "History could not be updated ({error}) and the file could not be moved back to its organized location. It remains at {}: {rollback_error}",
+                source_path.display()
+            )),
+        };
     }
     Ok(())
 }
