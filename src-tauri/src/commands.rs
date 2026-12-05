@@ -614,6 +614,27 @@ mod tests {
         assert!(validate_rules(&duplicate_in_same_rule).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn destination_check_detects_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("sortlume-symlink-test-{unique}"));
+        fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let link = directory.join("dangling-link");
+        symlink("missing-target", &link).expect("dangling symlink should be created");
+
+        assert!(entry_exists(&link));
+        assert!(!entry_exists(&directory.join("missing-entry")));
+
+        fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+
     #[test]
     fn root_containment_rejects_sibling_paths() {
         let root = Path::new("C:/Users/test/Downloads");
