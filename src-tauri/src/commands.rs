@@ -78,6 +78,7 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let mut names = HashSet::new();
+    let mut extensions_across_categories = HashSet::new();
 
     for rule in rules {
         if !(0..=1000).contains(&rule.priority) {
@@ -120,6 +121,11 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
             }
             if !rule_extensions.insert(normalized.clone()) {
                 return Err(format!("The extension .{normalized} appears more than once in category {name}."));
+            }
+            if !extensions_across_categories.insert(normalized.clone()) {
+                return Err(format!(
+                    "The extension .{normalized} is assigned to more than one category."
+                ));
             }
         }
     }
@@ -607,5 +613,43 @@ mod tests {
         let root = Path::new("C:/Users/test/Downloads");
         assert!(is_inside_root(root, &root.join("file.pdf")));
         assert!(!is_inside_root(root, Path::new("C:/Users/test/Downloads-old/file.pdf")));
+    }
+
+    #[test]
+    fn rule_validation_rejects_extensions_shared_between_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "School".into(),
+                extensions: vec!["PDF".into()],
+                priority: 5,
+            },
+        ];
+
+        let error = validate_rules(&rules).expect_err("shared extensions must be rejected");
+        assert!(error.contains(".pdf"));
+        assert!(error.contains("more than one category"));
+    }
+
+    #[test]
+    fn rule_validation_accepts_distinct_extensions_across_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into(), ".docx".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "Images".into(),
+                extensions: vec!["jpg".into(), "png".into()],
+                priority: 20,
+            },
+        ];
+
+        assert!(validate_rules(&rules).is_ok());
     }
 }
