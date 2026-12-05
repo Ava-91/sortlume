@@ -78,6 +78,7 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let mut names = HashSet::new();
+    let mut extensions_across_categories = HashSet::new();
 
     for rule in rules {
         if !(0..=1000).contains(&rule.priority) {
@@ -120,6 +121,11 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
             }
             if !rule_extensions.insert(normalized.clone()) {
                 return Err(format!("The extension .{normalized} appears more than once in category {name}."));
+            }
+            if !extensions_across_categories.insert(normalized.clone()) {
+                return Err(format!(
+                    "The extension .{normalized} is assigned to more than one category."
+                ));
             }
         }
     }
@@ -226,6 +232,12 @@ fn category_for<'a>(extension: &str, rules: &'a [OrganizingRule]) -> Option<&'a 
 
 fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
+}
+
+// Path::exists follows symlinks and reports false for dangling symlinks.
+// For destination safety, any directory entry must count as an existing destination.
+fn entry_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
@@ -356,7 +368,7 @@ pub fn preview_organize(
             None => continue,
         };
         let destination = root.join(&category).join(&file_name);
-        let conflict = destination.exists();
+        let conflict = entry_exists(&destination);
 
         plan.push(PlannedMove {
             root: root.to_string_lossy().to_string(),
@@ -411,7 +423,7 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
         if !destinations.insert(expected_destination.clone()) {
             return Err("The selected files contain duplicate destinations.".into());
         }
-        if expected_destination.exists() {
+        if entry_exists(&expected_destination) {
             return Err(format!(
                 "Destination already exists; it was not overwritten: {}",
                 expected_destination.display()
@@ -438,7 +450,7 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
                 .file_name()
                 .ok_or("Destination has no filename")?,
         );
-        if destination.exists() {
+        if entry_exists(&destination) {
             return Err(format!(
                 "Destination appeared during the operation; it was not overwritten: {}",
                 destination.display()
@@ -525,7 +537,7 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     if !destination_path.is_file() {
         return Err("The moved item is not a regular file.".into());
     }
-    if source_path.exists() {
+    if entry_exists(&source_path) {
         return Err("The original location already contains a file; undo will not overwrite it.".into());
     }
     let original_parent = source_path.parent().ok_or("Invalid original path")?;
@@ -568,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_priority_selects_the_lowest_numbered_matching_category() {
+    fn ambiguous_rules_are_rejected_and_priority_resolution_is_deterministic() {
         let rules = vec![
             OrganizingRule {
                 name: "Documents".into(),
@@ -581,7 +593,7 @@ mod tests {
                 priority: 5,
             },
         ];
-        assert!(validate_rules(&rules).is_ok());
+        assert!(validate_rules(&rules).is_err());
         assert_eq!(category_for("pdf", &rules), Some("School"));
     }
 
@@ -602,10 +614,69 @@ mod tests {
         assert!(validate_rules(&duplicate_in_same_rule).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn destination_check_detects_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("sortlume-symlink-test-{unique}"));
+        fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let link = directory.join("dangling-link");
+        symlink("missing-target", &link).expect("dangling symlink should be created");
+
+        assert!(entry_exists(&link));
+        assert!(!entry_exists(&directory.join("missing-entry")));
+
+        fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+
     #[test]
     fn root_containment_rejects_sibling_paths() {
         let root = Path::new("C:/Users/test/Downloads");
         assert!(is_inside_root(root, &root.join("file.pdf")));
         assert!(!is_inside_root(root, Path::new("C:/Users/test/Downloads-old/file.pdf")));
+    }
+
+    #[test]
+    fn rule_validation_rejects_extensions_shared_between_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "School".into(),
+                extensions: vec!["PDF".into()],
+                priority: 5,
+            },
+        ];
+
+        let error = validate_rules(&rules).expect_err("shared extensions must be rejected");
+        assert!(error.contains(".pdf"));
+        assert!(error.contains("more than one category"));
+    }
+
+    #[test]
+    fn rule_validation_accepts_distinct_extensions_across_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into(), ".docx".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "Images".into(),
+                extensions: vec!["jpg".into(), "png".into()],
+                priority: 20,
+            },
+        ];
+
+        assert!(validate_rules(&rules).is_ok());
     }
 }
