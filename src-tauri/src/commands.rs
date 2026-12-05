@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_priority_selects_the_lowest_numbered_matching_category() {
+    fn ambiguous_rules_are_rejected_and_priority_resolution_is_deterministic() {
         let rules = vec![
             OrganizingRule {
                 name: "Documents".into(),
@@ -587,7 +587,7 @@ mod tests {
                 priority: 5,
             },
         ];
-        assert!(validate_rules(&rules).is_ok());
+        assert!(validate_rules(&rules).is_err());
         assert_eq!(category_for("pdf", &rules), Some("School"));
     }
 
