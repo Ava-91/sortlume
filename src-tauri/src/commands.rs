@@ -234,6 +234,12 @@ fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
 }
 
+// Path::exists follows symlinks and reports false for dangling symlinks.
+// For destination safety, any directory entry must count as an existing destination.
+fn entry_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -362,7 +368,7 @@ pub fn preview_organize(
             None => continue,
         };
         let destination = root.join(&category).join(&file_name);
-        let conflict = destination.exists();
+        let conflict = entry_exists(&destination);
 
         plan.push(PlannedMove {
             root: root.to_string_lossy().to_string(),
@@ -417,7 +423,7 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
         if !destinations.insert(expected_destination.clone()) {
             return Err("The selected files contain duplicate destinations.".into());
         }
-        if expected_destination.exists() {
+        if entry_exists(&expected_destination) {
             return Err(format!(
                 "Destination already exists; it was not overwritten: {}",
                 expected_destination.display()
@@ -444,7 +450,7 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
                 .file_name()
                 .ok_or("Destination has no filename")?,
         );
-        if destination.exists() {
+        if entry_exists(&destination) {
             return Err(format!(
                 "Destination appeared during the operation; it was not overwritten: {}",
                 destination.display()
@@ -531,7 +537,7 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     if !destination_path.is_file() {
         return Err("The moved item is not a regular file.".into());
     }
-    if source_path.exists() {
+    if entry_exists(&source_path) {
         return Err("The original location already contains a file; undo will not overwrite it.".into());
     }
     let original_parent = source_path.parent().ok_or("Invalid original path")?;
