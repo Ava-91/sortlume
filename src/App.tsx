@@ -4,6 +4,265 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeftRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Undo2, Video, X } from "lucide-react";
 import type { FileEntry, Operation, PlannedMove, ScanResult } from "./types";
+import { Sidebar } from "./components/Sidebar";
+import { Topbar } from "./components/Topbar";
+
+type Tab = "overview" | "rules" | "history";
+type OrganizingRule = { name: string; extensions: string[]; priority: number };
+const isDesktop = "__TAURI_INTERNALS__" in window;
+const fmtSize = (n: number) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n/1024).toFixed(1)} KB` : n < 1073741824 ? `${(n/1048576).toFixed(1)} MB` : `${(n/1073741824).toFixed(2)} GB`;
+const iconFor = (ext: string) => {
+  if (["jpg","jpeg","png","gif","webp","svg","heic","bmp"].includes(ext)) return Image;
+  if (["mp3","wav","flac","m4a","ogg"].includes(ext)) return Music2;
+  if (["mp4","mov","mkv","avi","webm"].includes(ext)) return Video;
+  if (["pdf","doc","docx","txt","md","rtf","odt"].includes(ext)) return FileText;
+  if (["zip","rar","7z","tar","gz"].includes(ext)) return FileArchive;
+  return File;
+};
+
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>("overview");
+  const [folder, setFolder] = useState("");
+  const [files, setFiles] = useState<FileEntry[]>([]);
+  const [plan, setPlan] = useState<PlannedMove[]>([]);
+  const [history, setHistory] = useState<Operation[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [query, setQuery] = useState("");
+  const [notice, setNotice] = useState<{kind:"success"|"error"|"info";text:string}|null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [showPlan, setShowPlan] = useState(false);
+  const [planSelected, setPlanSelected] = useState<string[]>([]);
+  const [rules, setRules] = useState<OrganizingRule[]>([]);
+  const [savedRules, setSavedRules] = useState<OrganizingRule[]>([]);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyStatus, setHistoryStatus] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [lastScanAt, setLastScanAt] = useState<number | null>(null);
+  const [lastFolderChangeAt, setLastFolderChangeAt] = useState<number | null>(null);
+  const [newRuleName, setNewRuleName] = useState("");
+  const [newRuleExtensions, setNewRuleExtensions] = useState("");
+  const [watching, setWatching] = useState(false);
+  const [visibleFileCount, setVisibleFileCount] = useState(100);
+
+  const refreshHistory = useCallback(async () => {
+    try { setHistory(await invoke<Operation[]>("get_history")); } catch { /* app may be running in browser preview */ }
+  }, []);
+  const refreshRules = useCallback(async () => {
+    if (!isDesktop) return;
+    try {
+      const loaded = await invoke<OrganizingRule[]>("list_organizing_rules");
+      setRules(loaded);
+      setSavedRules(loaded);
+    } catch (error) {
+      setNotice({ kind: "error", text: String(error) });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshHistory();
+    void refreshRules();
+  }, [refreshHistory, refreshRules]);
+
+  const chooseFolder = async () => {
+    try {
+      const picked = await open({ directory: true, multiple: false, title: "Choose a folder to organize" });
+      if (typeof picked === "string") {
+        if (watching) {
+          await invoke("stop_folder_watch");
+          setWatching(false);
+        }
+        await scan(picked, false);
+      }
+    } catch (e) { setNotice({kind:"error",text:String(e)}); }
+  };
+  const scan = useCallback(async (path = folder, preserveSelection = false, quiet = false) => {
+    if (!path) return;
+    setLoading(true); if (!quiet) setNotice(null); setPlan([]); setPlanSelected([]); setShowPlan(false);
+    try {
+      const result = await invoke<ScanResult>("scan_directory", { path });
+      setFolder(result.folder);
+      setFiles(result.files);
+      setLastScanAt(Date.now());
+      setVisibleFileCount(100);
+      const availablePaths = new Set(result.files.map(file => file.path));
+      setSelected(current => preserveSelection ? current.filter(item => availablePaths.has(item)) : []);
+      if (!quiet) setNotice({kind:"success",text:`Found ${result.files.length} files · ${fmtSize(result.total_size)}`});
+    } catch (e) { if (!quiet) setNotice({kind:"error",text:String(e)}); else setNotice({kind:"error",text:"Folder refresh failed: "+String(e)}); }
+    finally { setLoading(false); }
+  }, [folder]);
+
+  const saveRules = async () => {
+    if (ruleErrors.length) { setNotice({ kind: "error", text: "Fix the rule issues shown below before saving." }); return; }
+    setLoading(true);
+    try {
+      const saved = await invoke<OrganizingRule[]>("save_organizing_rules", { rules });
+      setRules(saved);
+      setSavedRules(saved);
+      if (folder) await scan(folder, true);
+      setNotice({ kind: "success", text: "Your organizing rules were saved on this device." });
+    } catch (error) {
+      setNotice({ kind: "error", text: String(error) });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const updateRule = (index: number, patch: Partial<OrganizingRule>) => setRules(current => current.map((rule,i) => i === index ? { ...rule, ...patch } : rule));
+  const addRule = () => {
+    const name = newRuleName.trim();
+    const extensions = newRuleExtensions.split(",").map(value => value.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
+    if (!name || extensions.length === 0) {
+      setNotice({ kind: "error", text: "Enter a category name and at least one comma-separated extension." });
+      return;
+    }
+    const nextPriority = rules.reduce((maximum, rule) => Math.max(maximum, rule.priority), 0) + 10;
+    setRules(current => [...current, { name, extensions, priority: nextPriority }]);
+    setNewRuleName("");
+    setNewRuleExtensions("");
+    setNotice({ kind: "info", text: "Category added to the draft. Save your changes to use it." });
+  };
+
+  const selectVisibleEligible = () => setSelected(current => [...new Set([...current, ...visibleEligible.map(file => file.path)])]);
+  const invertVisibleEligible = () => {
+    const paths = new Set(visibleEligible.map(file => file.path));
+    setSelected(current => [...current.filter(path => !paths.has(path)), ...visibleEligible.filter(file => !selected.includes(file.path)).map(file => file.path)]);
+  };
+  const togglePlanItem = (source: string, checked: boolean) => setPlanSelected(current => checked ? [...current, source] : current.filter(path => path !== source));
+
+  const toggleWatching = async () => {
+    if (!folder || !isDesktop) return;
+    try {
+      if (watching) {
+        await invoke("stop_folder_watch");
+        setWatching(false);
+        setNotice({ kind: "info", text: "Folder monitoring stopped." });
+      } else {
+        await invoke("start_folder_watch", { path: folder });
+        setWatching(true);
+        setLastFolderChangeAt(null);
+        setNotice({ kind: "success", text: "Monitoring is on. New files refresh the list but remain unselected; nothing moves automatically." });
+      }
+    } catch (error) {
+      setNotice({ kind: "error", text: String(error) });
+    }
+  };
+
+  useEffect(() => {
+    if (!watching || !folder || !isDesktop) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    let debounce: number | undefined;
+
+    void listen("folder-changed", () => {
+      if (debounce !== undefined) window.clearTimeout(debounce);
+      debounce = window.setTimeout(() => {
+        if (active) { setLastFolderChangeAt(Date.now()); void scan(folder, true, true); }
+      }, 650);
+    }).then(stop => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch(error => {
+      if (active) setNotice({ kind: "error", text: String(error) });
+    });
+
+    return () => {
+      active = false;
+      if (debounce !== undefined) window.clearTimeout(debounce);
+      unlisten?.();
+    };
+  }, [watching, folder, scan]);
+  const makePlan = async () => {
+    if (!folder) return;
+    setLoading(true);
+    try {
+      const result = await invoke<PlannedMove[]>("preview_organize", { path: folder, selectedPaths: selected });
+      setPlan(result);
+      setPlanSelected(result.filter(item => !item.conflict).map(item => item.source));
+      setShowPlan(true);
+      setNotice({kind:"info",text:`${result.filter(x=>!x.conflict).length} safe moves ready to review`});
+    } catch(e) { setNotice({kind:"error",text:String(e)}); }
+    finally { setLoading(false); }
+  };
+  const applyPlan = async () => {
+    const safe = plan.filter(p=>!p.conflict && planSelected.includes(p.source));
+    if (!safe.length) return;
+    if (!window.confirm("Move " + safe.length + " selected files? Existing files will never be overwritten.")) return;
+    setApplying(true);
+    try {
+      const count = await invoke<number>("apply_moves", { moves: safe });
+      setShowPlan(false); setPlan([]); setPlanSelected([]); await scan(folder, true, true); await refreshHistory();
+      setNotice({kind:"success",text:`Moved ${count} files. Your operation history is updated.`});
+    } catch(e) {
+      // A later OS-level failure can happen after earlier files have moved.
+      await refreshHistory();
+      await scan(folder, true);
+      setNotice({kind:"error",text:String(e)});
+    }
+    finally { setApplying(false); }
+  };
+  const undo = async (id:number) => {
+    try {
+      await invoke("undo_operation", { id });
+      await scan(folder, true, true);
+      await refreshHistory();
+      setNotice({kind:"success",text:"Move successfully undone."});
+    } catch(e) { setNotice({kind:"error",text:String(e)}); }
+  };
+  const ruleForExtension = (extension: string) => rules.filter(rule => rule.extensions.some(value => value.replace(/^\./, "").toLowerCase() === extension.toLowerCase())).sort((a,b) => a.priority-b.priority)[0];
+  const eligibleFiles = files.filter(file => Boolean(ruleForExtension(file.extension)));
+  const filtered = useMemo(()=>files.filter(file=>{
+    const category = rules.find(rule => rule.extensions.some(value => value.replace(/^\./, "").toLowerCase() === file.extension.toLowerCase()))?.name ?? "Unmatched";
+    return file.name.toLowerCase().includes(query.toLowerCase()) && (categoryFilter === "all" || category === categoryFilter);
+  }),[files,query,categoryFilter,rules]);
+  const visibleFiles = filtered.slice(0,visibleFileCount);
+  const visibleEligible = visibleFiles.filter(file => Boolean(ruleForExtension(file.extension)));
+  const totalSize = files.reduce((a,f)=>a+f.size,0);
+  const extCount = new Set(files.map(f=>f.extension)).size;
+  const grouped = [...new Set(plan.map(item => item.category))].map(category=>({category,items:plan.filter(p=>p.category===category)}));
+  const rulesDirty = JSON.stringify(rules) !== JSON.stringify(savedRules);
+  const ruleErrors = (() => {
+    const errors: string[] = [];
+    const names = new Set<string>();
+    const extensions = new Map<string,string>();
+    for (const rule of rules) {
+      const name = rule.name.trim();
+      if (!name || name !== rule.name || name.length > 32 || !/^[a-zA-Z0-9 _-]+$/.test(name) || name.toLowerCase() === "other") errors.push("Invalid folder name: " + (rule.name || "Untitled"));
+      if (names.has(name.toLowerCase())) errors.push("Duplicate category name: " + name);
+      names.add(name.toLowerCase());
+      if (!Number.isInteger(rule.priority) || rule.priority < 0 || rule.priority > 1000) errors.push("Priority for " + name + " must be 0–1000.");
+      if (!rule.extensions.length) errors.push(name + " needs at least one extension.");
+      for (const raw of rule.extensions) {
+        const ext = raw.trim().replace(/^\./, "").toLowerCase();
+        if (!/^[a-z0-9]{1,12}$/.test(ext)) errors.push("Invalid extension in " + name + ": " + raw);
+        if (extensions.has(ext)) errors.push("." + ext + " is assigned to both " + extensions.get(ext) + " and " + name + ".");
+        else extensions.set(ext,name);
+      }
+    }
+    return [...new Set(errors)];
+  })();
+  const historyFiltered = history.filter(item => {
+    const value = (item.file_name + " " + item.source + " " + item.destination).toLowerCase();
+    return value.includes(historyQuery.toLowerCase()) && (historyStatus === "all" || item.status === historyStatus);
+  });
+  const safePlanCount = plan.filter(item => !item.conflict && planSelected.includes(item.source)).length;
+  const conflictCount = plan.filter(item => item.conflict).length;
+
+  useEffect(() => {
+    const eligiblePaths = new Set(eligibleFiles.map(file => file.path));
+    setSelected(current => current.filter(path => eligiblePaths.has(path)));
+  }, [files, rules]);
+
+  return <div className="app-shell">
+    <Sidebar tab={tab} onTabChange={setTab} />
+    <main className="main">
+      <Topbar tab={tab} />llback, useEffect, useMemo, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { ArrowLeftRight, Check, Clock3, File, FileArchive, FileText, Folder, FolderOpen, History, Image, LayoutDashboard, LoaderCircle, LockKeyhole, Music2, RefreshCw, Search, Settings2, ShieldCheck, Undo2, Video, X } from "lucide-react";
+import type { FileEntry, Operation, PlannedMove, ScanResult } from "./types";
 
 type Tab = "overview" | "rules" | "history";
 type OrganizingRule = { name: string; extensions: string[]; priority: number };
