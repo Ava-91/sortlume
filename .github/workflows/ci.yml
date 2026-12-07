@@ -33,8 +33,6 @@ jobs:
   rust:
     name: Rust build, lint, and tests
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,26 +40,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Generate Cargo.lock when missing
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "src-tauri/Cargo.lock")) {
-            cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
-          }
-      - name: Commit Cargo.lock when missing on this PR branch
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
-        shell: pwsh
-        run: |
-          git ls-files --error-unmatch src-tauri/Cargo.lock *> $null
-          if ($LASTEXITCODE -ne 0) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add src-tauri/Cargo.lock
-            git commit -m "chore(deps): commit Rust lockfile"
-            git push origin "HEAD:$env:PR_BRANCH"
-          }
       - run: cargo check --locked
         working-directory: src-tauri
       - run: cargo clippy --locked --all-targets -- -D warnings
