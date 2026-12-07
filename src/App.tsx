@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeftRight, Check, Clock3, Folder, FolderOpen, LoaderCircle, RefreshCw, Search, ShieldCheck, Undo2, X } from "lucide-react";
+import { ArrowLeftRight, Check, Folder, FolderOpen, LoaderCircle, RefreshCw, Search, ShieldCheck, X } from "lucide-react";
 import type { FileEntry, Operation, OrganizingRule, PlannedMove, ScanResult } from "./types";
 import { formatFileSize, iconForExtension } from "./lib/filePresentation";
 import { findRuleForExtension, validateOrganizingRules } from "./lib/rules";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar } from "./components/Topbar";
+import { HistoryPage } from "./components/HistoryPage";
 
 type Tab = "overview" | "rules" | "history";
 const isDesktop = "__TAURI_INTERNALS__" in window;
@@ -538,7 +539,16 @@ export default function App() {
           </section>
           <div className="hint-card"><ShieldCheck size={18}/><div><strong>Preview before applying.</strong><p>Saving a rule never moves existing files. Scan your folder again, select the files you want, then review the proposed destinations.</p></div></div>
         </>}
-        {tab==="history"&&<><div className="page-heading"><div className="eyebrow"><span className="eyebrow-line"/> YOUR ACTIVITY, YOUR CONTROL</div><h1>Every move, accounted for.</h1><p>A local record of what changed, with undo available whenever the original location can be safely restored.</p></div><section className="panel history-panel"><div className="history-toolbar"><div className="searchbox"><Search size={14}/><input aria-label="Search activity history" value={historyQuery} onChange={event=>setHistoryQuery(event.target.value)} placeholder="Search filenames or paths"/></div><select aria-label="Filter history by status" value={historyStatus} onChange={event=>setHistoryStatus(event.target.value)}><option value="all">All activity</option><option value="moved">Moved</option><option value="undone">Undone</option><option value="failed">Not moved</option><option value="needs_attention">Needs review</option></select><span>{historyFiltered.length} of {history.length}</span><button className="button secondary small" onClick={refreshHistory}><RefreshCw size={14}/> Refresh</button></div>{historyFiltered.length===0?<div className="empty-state"><div className="empty-icon"><Clock3 size={24}/></div><strong>{history.length?"No matching activity":"No file moves yet"}</strong><p>{history.length?"Change the search or status filter.":"Approved file moves will appear here."}</p></div>:historyFiltered.map(h=><div className="history-row" key={h.id}><div className="history-icon"><ArrowLeftRight size={16}/></div><div className="history-details"><strong>{h.file_name}</strong><span title={h.source+" -> "+h.destination}><small>FROM</small> {h.source} <ArrowLeftRight size={11}/> <small>TO</small> {h.destination}</span><small>{new Date(h.created_at).toLocaleString()}</small></div><span className={"status "+h.status}>{h.status==="moved"?"Moved":h.status==="undone"?"Undone":h.status==="failed"?"Not moved":"Needs review"}</span>{h.status==="moved"&&<button className="button secondary small undo-button" onClick={()=>undo(h.id)}><Undo2 size={14}/> Undo</button>}</div>)}</section></>}
+        {tab === "history" && <HistoryPage
+          history={history}
+          filteredHistory={historyFiltered}
+          query={historyQuery}
+          onQueryChange={setHistoryQuery}
+          status={historyStatus}
+          onStatusChange={setHistoryStatus}
+          onRefresh={refreshHistory}
+          onUndo={undo}
+        />}
         <footer className="footer"><span>MAKE ROOM FOR WHAT MATTERS.</span><span><LockKeyhole size={12}/> LOCAL PROCESSING · REVIEW BEFORE MOVING</span></footer>
       </div>
     </main>
