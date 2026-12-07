@@ -11,7 +11,7 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "test:domain": "tsc --target ES2020 --module commonjs --moduleResolution node --strict --outDir .test-dist src/types.ts src/lib/rules.ts && node --test tests/*.test.cjs",
+    "test:domain": "tsc --target ES2020 --module commonjs --moduleResolution node --strict --outDir .test-dist src/types.ts src/lib/rules.ts && node -e \"require('node:fs').writeFileSync('.test-dist/package.json', '{\\\"type\\\":\\\"commonjs\\\"}')\" && node --test tests/*.test.cjs",
     "test": "npm run test:domain"
   },
   "dependencies": {
