@@ -45,3 +45,80 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: error
           retention-days: 30
+  
+  installer-upgrade-smoke:
+    if: github.event_name == 'pull_request'
+    name: Windows install and upgrade smoke test
+    runs-on: windows-latest
+    steps:
+      - name: Check out the current base version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+
+      - name: Check out the proposed version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build baseline installer
+        working-directory: baseline
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          npm run tauri:build
+
+      - name: Install baseline and create a persistence marker
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "baseline/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Baseline NSIS installer was not produced." }
+          Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait
+          $appData = Join-Path $env:APPDATA "dev.ava91.sortlume"
+          New-Item -ItemType Directory -Force -Path $appData | Out-Null
+          Set-Content -Path (Join-Path $appData "upgrade-smoke-marker.txt") -Value "preserve-this-data"
+          $installed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $installed) { throw "Baseline Sortlume installation could not be located." }
+
+      - name: Build candidate upgrade installer
+        working-directory: candidate
+        shell: pwsh
+        run: |
+          $config = Get-Content "src-tauri/tauri.conf.json" -Raw
+          $config = $config.Replace('"version": "0.1.0"', '"version": "0.1.1"')
+          Set-Content "src-tauri/tauri.conf.json" $config
+          $cargo = Get-Content "src-tauri/Cargo.toml" -Raw
+          $cargo = $cargo.Replace('version = "0.1.0"', 'version = "0.1.1"')
+          Set-Content "src-tauri/Cargo.toml" $cargo
+          $package = Get-Content "package.json" -Raw
+          $package = $package.Replace('"version": "0.1.0"', '"version": "0.1.1"')
+          Set-Content "package.json" $package
+          npm install --no-audit --no-fund
+          npm run tauri:build
+
+      - name: Upgrade in place and verify user data survives
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "candidate/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "Candidate NSIS installer was not produced." }
+          Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait
+          $appData = Join-Path $env:APPDATA "dev.ava91.sortlume"
+          $marker = Join-Path $appData "upgrade-smoke-marker.txt"
+          if (-not (Test-Path $marker)) { throw "Upgrade removed existing user data." }
+          if ((Get-Content $marker -Raw).Trim() -ne "preserve-this-data") { throw "Upgrade marker content changed." }
+          $installed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $installed) { throw "Sortlume executable is missing after upgrade." }
+          $process = Start-Process -FilePath $installed.FullName -PassThru
+          Start-Sleep -Seconds 5
+          if ($process.HasExited) { throw "Sortlume exited unexpectedly during the launch smoke test." }
+          Stop-Process -Id $process.Id -Force
