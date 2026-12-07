@@ -1,7 +1,7 @@
 import type { OrganizingRule } from "../types";
 
 export function normalizeExtension(extension: string): string {
-  return extension.trim().replace(/^\\./, "").toLowerCase();
+  return extension.trim().replace(/^\./, "").toLowerCase();
 }
 
 export function findRuleForExtension(extension: string, rules: OrganizingRule[]): OrganizingRule | undefined {
