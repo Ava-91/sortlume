@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    fs::{File, OpenOptions},
+    io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tauri::State;
 
@@ -238,6 +241,156 @@ fn is_inside_root(root: &Path, candidate: &Path) -> bool {
 // For destination safety, any directory entry must count as an existing destination.
 fn entry_exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    if entry_exists(destination) {
+        return Err(format!("Destination already exists: {}", destination.display()));
+    }
+
+    // A hard link claims the destination name atomically and fails if it exists.
+    // It also preserves the original file's metadata when both paths share a volume.
+    match fs::hard_link(source, destination) {
+        Ok(()) => {
+            if let Err(error) = fs::remove_file(source) {
+                return match fs::remove_file(destination) {
+                    Ok(()) => Err(format!("Could not remove the original file; the move was rolled back: {error}")),
+                    Err(rollback_error) => Err(format!(
+                        "Could not remove the original file ({error}) or roll back the destination ({}): {rollback_error}",
+                        destination.display()
+                    )),
+                };
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Destination already exists: {}", destination.display()));
+        }
+        Err(_) => {
+            // Cross-volume moves cannot hard-link the source. Copy to a temporary
+            // file beside the destination, then hard-link that complete file into
+            // place so the final destination name is still claimed atomically.
+        }
+    }
+
+    let metadata = fs::metadata(source)
+        .map_err(|error| format!("Could not inspect source file: {error}"))?;
+    let parent = destination.parent().ok_or("Destination has no parent folder")?;
+    let mut staging_path = None;
+    let mut staging_file = None;
+
+    for _ in 0..32 {
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".sortlume-tmp-{}-{sequence}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).read(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                staging_path = Some(candidate);
+                staging_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Could not create a safe staging file: {error}")),
+        }
+    }
+
+    let staging_path = staging_path.ok_or("Could not reserve a unique staging filename")?;
+    let mut staging_file = staging_file.ok_or("Could not open the staging file")?;
+    let copy_result = (|| -> Result<(), String> {
+        let mut input = File::open(source)
+            .map_err(|error| format!("Could not open source file: {error}"))?;
+        io::copy(&mut input, &mut staging_file)
+            .map_err(|error| format!("Could not copy file contents: {error}"))?;
+        staging_file
+            .set_permissions(metadata.permissions())
+            .map_err(|error| format!("Could not preserve file permissions: {error}"))?;
+        staging_file
+            .sync_all()
+            .map_err(|error| format!("Could not flush staged file to disk: {error}"))?;
+        Ok(())
+    })();
+    drop(staging_file);
+
+    if let Err(error) = copy_result {
+        let _ = fs::remove_file(&staging_path);
+        return Err(error);
+    }
+
+    if let Err(error) = fs::hard_link(&staging_path, destination) {
+        let _ = fs::remove_file(&staging_path);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!("Destination appeared during the operation: {}", destination.display()));
+        }
+        return Err(format!(
+            "The destination filesystem cannot safely publish a no-overwrite move: {error}"
+        ));
+    }
+
+    if let Err(error) = fs::remove_file(&staging_path) {
+        let rollback = fs::remove_file(destination);
+        return match rollback {
+            Ok(()) => Err(format!("Could not clean up the staging file; the move was rolled back: {error}")),
+            Err(rollback_error) => Err(format!(
+                "Staging cleanup failed ({error}) and the destination could not be rolled back ({}): {rollback_error}",
+                destination.display()
+            )),
+        };
+    }
+
+    if let Err(error) = fs::remove_file(source) {
+        return match fs::remove_file(destination) {
+            Ok(()) => Err(format!("Could not remove the original file; the move was rolled back: {error}")),
+            Err(rollback_error) => Err(format!(
+                "Could not remove the original file ({error}) or roll back the destination ({}): {rollback_error}",
+                destination.display()
+            )),
+        };
+    }
+
+    Ok(())
+}
+
+pub(crate) fn recover_pending_operations(db: &Connection) -> Result<(), String> {
+    let pending = {
+        let mut statement = db
+            .prepare("SELECT id, source, destination, status FROM operations WHERE status IN ('pending', 'undo_pending')")
+            .map_err(|error| format!("Could not inspect pending file operations: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|error| format!("Could not read pending file operations: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Could not decode pending file operations: {error}"))?
+    };
+
+    for (id, source, destination, previous_status) in pending {
+        let source_exists = entry_exists(Path::new(&source));
+        let destination_exists = entry_exists(Path::new(&destination));
+        let recovered_status = match (previous_status.as_str(), source_exists, destination_exists) {
+            ("pending", true, false) => "failed",
+            ("pending", false, true) => "moved",
+            ("undo_pending", true, false) => "undone",
+            ("undo_pending", false, true) => "moved",
+            _ => "needs_attention",
+        };
+        db.execute(
+            "UPDATE operations SET status=?1 WHERE id=?2",
+            rusqlite::params![recovered_status, id],
+        )
+        .map_err(|error| format!("Could not reconcile operation {id}: {error}"))?;
+    }
+
+    Ok(())
 }
 
 fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
