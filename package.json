@@ -10,7 +10,9 @@
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "test:domain": "tsc --target ES2020 --module commonjs --moduleResolution node --strict --outDir .test-dist src/types.ts src/lib/rules.ts && node --test tests/*.test.cjs",
+    "test": "npm run test:domain"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
