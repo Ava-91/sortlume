@@ -820,7 +820,7 @@ mod tests {
             .expect("status rows")
             .collect::<Result<Vec<_>, _>>()
             .expect("status values");
-        assert_eq!(statuses, ["moved", "failed"]);
+        assert_eq!(statuses, vec!["moved".to_string(), "failed".to_string()]);
         drop(db);
         fs::remove_dir_all(directory).expect("cleanup");
     }
@@ -899,7 +899,7 @@ mod tests {
             db.query_row("SELECT status FROM operations WHERE id=?1", [id], |row| row.get::<_, String>(0))
                 .expect("recovered status")
         });
-        assert_eq!(statuses, ["failed", "moved", "undone", "moved", "needs_attention"]);
+        assert_eq!(statuses, vec!["failed", "moved", "undone", "moved", "needs_attention"]);
         fs::remove_dir_all(directory).expect("cleanup");
     }
 
