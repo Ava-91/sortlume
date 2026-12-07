@@ -680,7 +680,7 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
         .map_err(|error| format!("Operation not found: {error}"))?;
 
     if status != "moved" {
-        return Err("This operation has already been undone.".into());
+        return Err("This operation is not currently available to undo.".into());
     }
     let source_path = PathBuf::from(&source);
     let destination_path = PathBuf::from(&destination)
@@ -690,7 +690,7 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
         return Err("The moved item is not a regular file.".into());
     }
     if entry_exists(&source_path) {
-        return Err("The original location already contains a file; undo will not overwrite it.".into());
+        return Err("The original location already contains an entry; undo will not overwrite it.".into());
     }
     let original_parent = source_path.parent().ok_or("Invalid original path")?;
     let canonical_original_parent = original_parent
@@ -701,17 +701,32 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
         return Err("The recorded paths failed safety validation.".into());
     }
 
-    fs::rename(&destination_path, &source_path)
-        .map_err(|error| format!("Could not restore file: {error}"))?;
-    if let Err(error) = db.execute("UPDATE operations SET status='undone' WHERE id=?1", [id]) {
-        return match fs::rename(&source_path, &destination_path) {
-            Ok(()) => Err(format!("Undo was rolled back because history could not be updated: {error}")),
-            Err(rollback_error) => Err(format!(
-                "History could not be updated ({error}) and the file could not be moved back to its organized location. It remains at {}: {rollback_error}",
-                source_path.display()
-            )),
-        };
+    let changed = db.execute(
+        "UPDATE operations SET status='undo_pending' WHERE id=?1 AND status='moved'",
+        [id],
+    ).map_err(|error| format!("Could not prepare undo history: {error}"))?;
+    if changed != 1 {
+        return Err("This operation changed before undo could begin. Refresh history and try again.".into());
     }
+    drop(db);
+
+    if let Err(error) = move_file_no_replace(&destination_path, &source_path) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.execute("UPDATE operations SET status='moved' WHERE id=?1 AND status='undo_pending'", [id]);
+        }
+        return Err(format!("Could not safely restore the file: {error}"));
+    }
+
+    let db = state.db.lock().map_err(|_| {
+        "The file was restored, but its history could not be finalized. Sortlume will reconcile this pending undo when it next starts.".to_string()
+    })?;
+    db.execute(
+        "UPDATE operations SET status='undone' WHERE id=?1 AND status='undo_pending'",
+        [id],
+    ).map_err(|error| format!(
+        "The file was restored, but its history status could not be finalized ({error}). Sortlume will reconcile this pending undo when it next starts."
+    ))?;
+
     Ok(())
 }
 
