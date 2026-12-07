@@ -565,12 +565,11 @@ pub fn preview_organize(
 
     let mut plan = Vec::new();
     for raw_path in selected_paths {
-        let source = match PathBuf::from(&raw_path).canonicalize() {
-            Ok(source) => source,
-            Err(_) => continue,
-        };
+        let source = PathBuf::from(&raw_path)
+            .canonicalize()
+            .map_err(|error| format!("A selected file is no longer available. Rescan the folder and try again: {error}"))?;
         if !is_inside_root(&root, &source) || !source.is_file() || source.parent() != Some(root.as_path()) {
-            continue;
+            return Err("A selected file is no longer directly inside the chosen folder. Rescan before previewing.".into());
         }
 
         let file_name = match source.file_name().and_then(|value| value.to_str()) {
@@ -578,10 +577,9 @@ pub fn preview_organize(
             None => continue,
         };
         let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
-        let category = match category_for(extension, &rules) {
-            Some(category) => category.to_string(),
-            None => continue,
-        };
+        let category = category_for(extension, &rules)
+            .ok_or("A selected file no longer matches an enabled organizing rule. Review your selection and rules.")?
+            .to_string();
         let destination = root.join(&category).join(&file_name);
         let conflict = entry_exists(&destination);
 
