@@ -89,7 +89,8 @@ jobs:
           $appData = Join-Path $env:APPDATA "dev.ava91.sortlume"
           New-Item -ItemType Directory -Force -Path $appData | Out-Null
           Set-Content -Path (Join-Path $appData "upgrade-smoke-marker.txt") -Value "preserve-this-data"
-          $installed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $searchRoots = @((Join-Path $env:LOCALAPPDATA "Programs"), $env:LOCALAPPDATA, $env:ProgramFiles)
+          $installed = Get-ChildItem -Path $searchRoots -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $installed) { throw "Baseline Sortlume installation could not be located." }
 
       - name: Build candidate upgrade installer
@@ -115,8 +116,11 @@ jobs:
           $marker = Join-Path $appData "upgrade-smoke-marker.txt"
           if (-not (Test-Path $marker)) { throw "Upgrade removed existing user data." }
           if ((Get-Content $marker -Raw).Trim() -ne "preserve-this-data") { throw "Upgrade marker content changed." }
-          $installed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Programs") -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $searchRoots = @((Join-Path $env:LOCALAPPDATA "Programs"), $env:LOCALAPPDATA, $env:ProgramFiles)
+          $installed = Get-ChildItem -Path $searchRoots -Filter "Sortlume.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $installed) { throw "Sortlume executable is missing after upgrade." }
+          $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($installed.FullName).ProductVersion
+          if ($version -notmatch "0\\.1\\.1") { throw "Expected upgraded version 0.1.1, found $version." }
           $process = Start-Process -FilePath $installed.FullName -PassThru
           Start-Sleep -Seconds 5
           if ($process.HasExited) { throw "Sortlume exited unexpectedly during the launch smoke test." }
