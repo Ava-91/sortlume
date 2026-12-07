@@ -843,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_moves_cannot_replace_the_same_destination() {
+        let directory = unique_test_directory("race");
+        let source_a = directory.join("source-a.txt");
+        let source_b = directory.join("source-b.txt");
+        let destination = directory.join("shared-destination.txt");
+        fs::write(&source_a, b"first").expect("first source");
+        fs::write(&source_b, b"second").expect("second source");
+
+        let destination_a = destination.clone();
+        let thread_a = std::thread::spawn(move || move_file_no_replace(&source_a, &destination_a));
+        let destination_b = destination.clone();
+        let thread_b = std::thread::spawn(move || move_file_no_replace(&source_b, &destination_b));
+        let result_a = thread_a.join().expect("first worker");
+        let result_b = thread_b.join().expect("second worker");
+
+        assert_ne!(result_a.is_ok(), result_b.is_ok(), "exactly one move must claim the destination");
+        let contents = fs::read(&destination).expect("winning destination");
+        assert!(contents == b"first" || contents == b"second");
+        assert_ne!(entry_exists(&directory.join("source-a.txt")), entry_exists(&directory.join("source-b.txt")));
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
     fn no_replace_move_never_overwrites_an_existing_destination() {
         let directory = unique_test_directory("conflict");
         let source = directory.join("source.txt");
