@@ -151,6 +151,7 @@ export default function App() {
     if (!watching || !folder || !isDesktop) return;
     let active = true;
     let unlisten: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
     let debounce: number | undefined;
 
     void listen("folder-changed", () => {
@@ -162,13 +163,23 @@ export default function App() {
       if (active) unlisten = stop;
       else stop();
     }).catch(error => {
-      if (active) setNotice({ kind: "error", text: String(error) });
+      if (active) setNotice({ kind: "error", text: "Folder change notifications stopped: " + String(error) });
+    });
+
+    void listen<string>("folder-watch-error", event => {
+      if (active) setNotice({ kind: "error", text: "Folder monitoring error: " + event.payload });
+    }).then(stop => {
+      if (active) unlistenError = stop;
+      else stop();
+    }).catch(error => {
+      if (active) setNotice({ kind: "error", text: "Could not listen for folder monitoring errors: " + String(error) });
     });
 
     return () => {
       active = false;
       if (debounce !== undefined) window.clearTimeout(debounce);
       unlisten?.();
+      unlistenError?.();
     };
   }, [watching, folder, scan]);
   const makePlan = async () => {
