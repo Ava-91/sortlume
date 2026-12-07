@@ -408,7 +408,7 @@ fn journaled_move(
     let db = state.db.lock().map_err(|_| {
         "File was moved, but the history database is unavailable. Sortlume will reconcile this pending operation when it next starts.".to_string()
     })?;
-    db.execute("UPDATE operations SET status='moved' WHERE id=?1", [operation_id)
+    db.execute("UPDATE operations SET status='moved' WHERE id=?1", [operation_id])
         .map_err(|error| format!(
             "{file_name} was moved successfully, but its history status could not be finalized ({error}). Sortlume will reconcile this pending operation when it next starts."
         ))?;
@@ -672,9 +672,6 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
             ));
         }
 
-        let db_guard = state.db.lock().map_err(|_| "History database is unavailable")?;
-        // The database guard is released before file IO inside journaled_move.
-        drop(db_guard);
         journaled_move(&state, &source, &destination, &file_name)?;
 
         completed += 1;
