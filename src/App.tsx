@@ -514,7 +514,6 @@ export default function App() {
         </>}
         {tab === "rules" && <RulesPage
           rules={rules}
-          savedRules={savedRules}
           rulesDirty={rulesDirty}
           loading={loading}
           ruleErrors={ruleErrors}
