@@ -75,6 +75,7 @@ pub fn run() {
             db.pragma_update(None, "synchronous", "FULL")?;
             db.pragma_update(None, "foreign_keys", "ON")?;
             storage::migrate_database(&mut db).map_err(std::io::Error::other)?;
+            commands::recover_pending_operations(&db).map_err(std::io::Error::other)?;
             app.manage(AppState { db: Mutex::new(db) });
             app.manage(WatcherState {
                 watcher: Mutex::new(None),
