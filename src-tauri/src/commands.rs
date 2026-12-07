@@ -409,6 +409,15 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
     Ok(())
 }
 
+fn requires_manual_recovery(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("rollback failed")
+        || message.contains("could not be rolled back")
+        || message.contains("or roll back the destination")
+        || message.contains("or remove the staged destination")
+        || message.contains("could not be removed")
+}
+
 fn journaled_move(
     state: &AppState,
     source: &Path,
@@ -431,8 +440,9 @@ fn journaled_move(
     };
 
     if let Err(error) = move_file_no_replace(source, destination) {
+        let status = if requires_manual_recovery(&error) { "needs_attention" } else { "failed" };
         if let Ok(db) = state.db.lock() {
-            let _ = db.execute("UPDATE operations SET status='failed' WHERE id=?1", [operation_id]);
+            let _ = db.execute("UPDATE operations SET status=?1 WHERE id=?2", rusqlite::params![status, operation_id]);
         }
         return Err(format!("Could not safely move {file_name}: {error}"));
     }
@@ -780,8 +790,12 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     drop(db);
 
     if let Err(error) = move_file_no_replace(&destination_path, &source_path) {
+        let status = if requires_manual_recovery(&error) { "needs_attention" } else { "moved" };
         if let Ok(db) = state.db.lock() {
-            let _ = db.execute("UPDATE operations SET status='moved' WHERE id=?1 AND status='undo_pending'", [id]);
+            let _ = db.execute(
+                "UPDATE operations SET status=?1 WHERE id=?2 AND status='undo_pending'",
+                rusqlite::params![status, id],
+            );
         }
         return Err(format!("Could not safely restore the file: {error}"));
     }
