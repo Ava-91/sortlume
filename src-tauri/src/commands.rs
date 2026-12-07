@@ -779,6 +779,53 @@ mod tests {
     }
 
     #[test]
+    fn journaled_move_records_success_and_refused_conflicts() {
+        use std::sync::Mutex;
+
+        let directory = unique_test_directory("journal");
+        let source = directory.join("source.txt");
+        let destination = directory.join("organized.txt");
+        let conflict_source = directory.join("conflict-source.txt");
+        let conflict_destination = directory.join("existing.txt");
+        fs::write(&source, b"journal this move").expect("source");
+        fs::write(&conflict_source, b"leave this source").expect("conflict source");
+        fs::write(&conflict_destination, b"never overwrite").expect("existing destination");
+
+        let db = Connection::open_in_memory().expect("in-memory database");
+        db.execute_batch(
+            "CREATE TABLE operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'moved',
+                created_at TEXT NOT NULL
+            );",
+        ).expect("operation table");
+        let state = AppState { db: Mutex::new(db) };
+
+        journaled_move(&state, &source, &destination, "source.txt").expect("journaled move");
+        let error = journaled_move(&state, &conflict_source, &conflict_destination, "conflict-source.txt")
+            .expect_err("existing destination must be refused");
+        assert!(error.contains("already exists"));
+        assert!(!entry_exists(&source));
+        assert_eq!(fs::read(&destination).expect("moved content"), b"journal this move");
+        assert_eq!(fs::read(&conflict_source).expect("conflict source remains"), b"leave this source");
+        assert_eq!(fs::read(&conflict_destination).expect("existing content"), b"never overwrite");
+
+        let db = state.db.lock().expect("database lock");
+        let statuses = db.prepare("SELECT status FROM operations ORDER BY id")
+            .expect("status query")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("status rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("status values");
+        assert_eq!(statuses, ["moved", "failed"]);
+        drop(db);
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
     fn no_replace_move_preserves_content_and_removes_source() {
         let directory = unique_test_directory("move");
         let source = directory.join("source.txt");
