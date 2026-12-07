@@ -367,3 +367,10 @@ button:disabled { cursor: not-allowed; }
 input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--lime); cursor: pointer; }
 .status.failed { color: #e0a99b; }
 .status.needs_attention { color: #f0c27d; }
+
+@media (max-width: 760px) {
+  .brand { justify-content: center; padding-left: 0; padding-right: 0; }
+  .brand-copy, .side-label, .privacy-card, .version { display: none; }
+  .nav-item { justify-content: center; padding-left: 0; padding-right: 0; font-size: 0; }
+  .nav-item svg { flex: 0 0 auto; }
+}
