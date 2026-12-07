@@ -734,6 +734,95 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
 mod tests {
     use super::*;
 
+    fn unique_test_directory(label: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("sortlume-{label}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&path).expect("temporary directory should be created");
+        path
+    }
+
+    #[test]
+    fn no_replace_move_preserves_content_and_removes_source() {
+        let directory = unique_test_directory("move");
+        let source = directory.join("source.txt");
+        let destination = directory.join("destination.txt");
+        fs::write(&source, b"Sortlume test content").expect("source file");
+        move_file_no_replace(&source, &destination).expect("safe move");
+
+        assert!(!entry_exists(&source));
+        assert_eq!(fs::read(&destination).expect("destination content"), b"Sortlume test content");
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn no_replace_move_never_overwrites_an_existing_destination() {
+        let directory = unique_test_directory("conflict");
+        let source = directory.join("source.txt");
+        let destination = directory.join("destination.txt");
+        fs::write(&source, b"source data").expect("source file");
+        fs::write(&destination, b"keep this data").expect("existing destination");
+
+        let error = move_file_no_replace(&source, &destination).expect_err("existing target must be refused");
+        assert!(error.contains("already exists"));
+        assert_eq!(fs::read(&source).expect("source remains"), b"source data");
+        assert_eq!(fs::read(&destination).expect("destination remains"), b"keep this data");
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn startup_recovery_reconciles_pending_move_and_undo_states() {
+        let directory = unique_test_directory("recovery");
+        let source_failed = directory.join("source-failed");
+        let destination_moved = directory.join("destination-moved");
+        let source_undone = directory.join("source-undone");
+        let destination_undo_pending = directory.join("destination-undo-pending");
+        let source_ambiguous = directory.join("source-ambiguous");
+        let destination_ambiguous = directory.join("destination-ambiguous");
+
+        fs::write(&source_failed, b"still here").expect("failed source");
+        fs::write(&destination_moved, b"moved").expect("moved destination");
+        fs::write(&source_undone, b"restored").expect("undone source");
+        fs::write(&destination_undo_pending, b"still organized").expect("undo-pending destination");
+        fs::write(&source_ambiguous, b"both exist").expect("ambiguous source");
+        fs::write(&destination_ambiguous, b"both exist").expect("ambiguous destination");
+
+        let db = Connection::open_in_memory().expect("in-memory database");
+        db.execute_batch(
+            "CREATE TABLE operations (
+                id INTEGER PRIMARY KEY,
+                source TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                status TEXT NOT NULL
+            );",
+        ).expect("operation table");
+
+        let rows = [
+            (1, source_failed.to_string_lossy().to_string(), directory.join("missing-a").to_string_lossy().to_string(), "pending"),
+            (2, directory.join("missing-b").to_string_lossy().to_string(), destination_moved.to_string_lossy().to_string(), "pending"),
+            (3, source_undone.to_string_lossy().to_string(), directory.join("missing-c").to_string_lossy().to_string(), "undo_pending"),
+            (4, directory.join("missing-d").to_string_lossy().to_string(), destination_undo_pending.to_string_lossy().to_string(), "undo_pending"),
+            (5, source_ambiguous.to_string_lossy().to_string(), destination_ambiguous.to_string_lossy().to_string(), "pending"),
+        ];
+        for (id, source, destination, status) in rows {
+            db.execute(
+                "INSERT INTO operations(id,source,destination,status) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![id, source, destination, status],
+            ).expect("insert recovery fixture");
+        }
+
+        recover_pending_operations(&db).expect("recover pending operations");
+        let statuses = [1, 2, 3, 4, 5].map(|id| {
+            db.query_row("SELECT status FROM operations WHERE id=?1", [id], |row| row.get::<_, String>(0))
+                .expect("recovered status")
+        });
+        assert_eq!(statuses, ["failed", "moved", "undone", "moved", "needs_attention"]);
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
     #[test]
     fn known_extensions_map_to_expected_folders() {
         let rules = default_rules();
