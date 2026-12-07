@@ -44,6 +44,9 @@ test("rejects duplicate category names regardless of case", () => {
 test("rejects unsafe names, reserved Other folder, invalid extensions and priorities", () => {
   assert.ok(validateOrganizingRules([{ name: "../outside", extensions: ["pdf"], priority: 0 }]).length);
   assert.ok(validateOrganizingRules([{ name: "Other", extensions: ["pdf"], priority: 0 }]).length);
+  assert.ok(validateOrganizingRules([{ name: "CON", extensions: ["pdf"], priority: 0 }]).length);
+  assert.ok(validateOrganizingRules([]).length);
+  assert.ok(validateOrganizingRules(Array.from({ length: 41 }, (_, index) => ({ name: "Folder" + index, extensions: ["ext" + index], priority: index }))).length);
   assert.ok(validateOrganizingRules([{ name: "Documents", extensions: ["bad extension"], priority: 0 }]).length);
   assert.ok(validateOrganizingRules([{ name: "Documents", extensions: ["pdf"], priority: 1001 }]).length);
 });
