@@ -23,15 +23,15 @@ Files with unrecognized extensions are left where they are. Subfolders are not r
 ## Stack
 
 - Tauri 2 + Rust
-- React + TypeScript + Vite
+- React + TypeScript + Vite (exact direct dependency versions and a committed npm lockfile; use `npm ci`)
 - SQLite via rusqlite
 - notify for opt-in folder monitoring
 
 ## Development
 
-Requirements: Node.js 22+, npm, Rust stable, Windows MSVC C++ build tools, and WebView2.
+Requirements: Node.js 22.16.0 with npm 10.9.2, Rust stable, Windows MSVC C++ build tools, and WebView2.
 
-    npm install
+    npm ci
     npm run tauri:dev
 
 Build a Windows installer:
@@ -40,6 +40,8 @@ Build a Windows installer:
 
 Frontend checks:
 
+    npm ci
+    npm run test
     npm run typecheck
     npm run build
 
