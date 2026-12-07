@@ -364,6 +364,38 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
         };
     }
 
+    match fs::metadata(source) {
+        Ok(current) => {
+            let changed = current.len() != metadata.len()
+                || current.modified().ok() != metadata.modified().ok();
+            if changed {
+                let rollback = fs::remove_file(destination);
+                return match rollback {
+                    Ok(()) => Err("The source file changed while Sortlume was preparing the cross-volume move. The staged copy was removed; rescan and try again.".into()),
+                    Err(error) => Err(format!(
+                        "The source changed during the move and the staged destination could not be removed ({}): {error}",
+                        destination.display()
+                    )),
+                };
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Another process removed the source after the copy completed. Keep
+            // the complete destination copy rather than deleting the only copy.
+            return Ok(());
+        }
+        Err(error) => {
+            let rollback = fs::remove_file(destination);
+            return match rollback {
+                Ok(()) => Err(format!("Could not re-check the source before removal; the staged move was rolled back: {error}")),
+                Err(rollback_error) => Err(format!(
+                    "Could not re-check the source ({error}) or roll back the destination ({}): {rollback_error}",
+                    destination.display()
+                )),
+            };
+        }
+    }
+
     if let Err(error) = fs::remove_file(source) {
         return match fs::remove_file(destination) {
             Ok(()) => Err(format!("Could not remove the original file; the move was rolled back: {error}")),
