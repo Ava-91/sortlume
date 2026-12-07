@@ -972,7 +972,10 @@ mod tests {
             db.query_row("SELECT status FROM operations WHERE id=?1", [id], |row| row.get::<_, String>(0))
                 .expect("recovered status")
         });
-        assert_eq!(statuses, vec!["failed", "moved", "undone", "moved", "needs_attention"]);
+        assert_eq!(
+            statuses.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["failed", "moved", "undone", "moved", "needs_attention"]
+        );
         fs::remove_dir_all(directory).expect("cleanup");
     }
 
