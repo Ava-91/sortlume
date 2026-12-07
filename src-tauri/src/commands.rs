@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    fs::{File, OpenOptions},
+    io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tauri::State;
 
@@ -78,6 +81,7 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     let mut names = HashSet::new();
+    let mut extensions_across_categories = HashSet::new();
 
     for rule in rules {
         if !(0..=1000).contains(&rule.priority) {
@@ -120,6 +124,11 @@ fn validate_rules(rules: &[OrganizingRule]) -> Result<(), String> {
             }
             if !rule_extensions.insert(normalized.clone()) {
                 return Err(format!("The extension .{normalized} appears more than once in category {name}."));
+            }
+            if !extensions_across_categories.insert(normalized.clone()) {
+                return Err(format!(
+                    "The extension .{normalized} is assigned to more than one category."
+                ));
             }
         }
     }
@@ -226,6 +235,266 @@ fn category_for<'a>(extension: &str, rules: &'a [OrganizingRule]) -> Option<&'a 
 
 fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     candidate.starts_with(root)
+}
+
+// Path::exists follows symlinks and reports false for dangling symlinks.
+// For destination safety, any directory entry must count as an existing destination.
+fn entry_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn move_path_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let source_wide = source.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let destination_wide = destination.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let moved = unsafe { MoveFileW(source_wide.as_ptr(), destination_wide.as_ptr()) };
+    if moved != 0 {
+        Ok(())
+    } else {
+        let code = unsafe { GetLastError() };
+        Err(std::io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+#[cfg(not(windows))]
+fn move_path_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, destination)?;
+    if let Err(error) = fs::remove_file(source) {
+        return match fs::remove_file(destination) {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(std::io::Error::other(format!(
+                "source removal failed ({error}); destination rollback failed ({rollback_error})"
+            ))),
+        };
+    }
+    Ok(())
+}
+
+fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    if entry_exists(destination) {
+        return Err(format!("Destination already exists: {}", destination.display()));
+    }
+
+    // MoveFileW is an atomic, no-replace rename on Windows. On other platforms,
+    // a hard-link/unlink pair atomically claims the destination name.
+    match move_path_no_replace(source, destination) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Destination already exists: {}", destination.display()));
+        }
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(17) => {
+            // Windows cannot rename across volumes; stage a complete copy beside
+            // the destination and publish it with another no-replace MoveFileW.
+        }
+        #[cfg(not(windows))]
+        Err(_) => {
+            // Hard links can fail across volumes or on filesystems without support.
+            // A staged file on the destination volume still permits an atomic claim.
+        }
+        #[cfg(windows)]
+        Err(error) => return Err(format!("Could not move file without replacing a destination: {error}")),
+    }
+
+    let metadata = fs::metadata(source)
+        .map_err(|error| format!("Could not inspect source file: {error}"))?;
+    if metadata.permissions().readonly() {
+        return Err("This file is read-only and is on a different volume. Change its permissions before moving it.".into());
+    }
+    let parent = destination.parent().ok_or("Destination has no parent folder")?;
+    let mut staging_path = None;
+    let mut staging_file = None;
+
+    for _ in 0..32 {
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".sortlume-tmp-{}-{sequence}", std::process::id()));
+        match OpenOptions::new().write(true).read(true).create_new(true).open(&candidate) {
+            Ok(file) => {
+                staging_path = Some(candidate);
+                staging_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Could not create a safe staging file: {error}")),
+        }
+    }
+
+    let staging_path = staging_path.ok_or("Could not reserve a unique staging filename")?;
+    let mut staging_file = staging_file.ok_or("Could not open the staging file")?;
+    let copy_result = (|| -> Result<(), String> {
+        let mut input = File::open(source)
+            .map_err(|error| format!("Could not open source file: {error}"))?;
+        io::copy(&mut input, &mut staging_file)
+            .map_err(|error| format!("Could not copy file contents: {error}"))?;
+        staging_file.sync_all()
+            .map_err(|error| format!("Could not flush staged file to disk: {error}"))?;
+        Ok(())
+    })();
+    drop(staging_file);
+
+    if let Err(error) = copy_result {
+        let _ = fs::remove_file(&staging_path);
+        return Err(error);
+    }
+
+    if let Err(error) = move_path_no_replace(&staging_path, destination) {
+        let _ = fs::remove_file(&staging_path);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!("Destination appeared during the operation: {}", destination.display()));
+        }
+        return Err(format!(
+            "The destination filesystem cannot safely publish a no-overwrite move: {error}"
+        ));
+    }
+
+    if let Err(error) = fs::set_permissions(destination, metadata.permissions()) {
+        let rollback = fs::remove_file(destination);
+        return match rollback {
+            Ok(()) => Err(format!("Could not preserve source permissions; the move was rolled back: {error}")),
+            Err(rollback_error) => Err(format!(
+                "Could not preserve permissions ({error}) or remove the staged destination ({}): {rollback_error}",
+                destination.display()
+            )),
+        };
+    }
+
+    match fs::metadata(source) {
+        Ok(current) => {
+            let changed = current.len() != metadata.len()
+                || current.modified().ok() != metadata.modified().ok();
+            if changed {
+                let rollback = fs::remove_file(destination);
+                return match rollback {
+                    Ok(()) => Err("The source file changed while Sortlume was preparing the cross-volume move. The staged copy was removed; rescan and try again.".into()),
+                    Err(error) => Err(format!(
+                        "The source changed during the move and the staged destination could not be removed ({}): {error}",
+                        destination.display()
+                    )),
+                };
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Another process removed the source after the copy completed. Keep
+            // the complete destination copy rather than deleting the only copy.
+            return Ok(());
+        }
+        Err(error) => {
+            let rollback = fs::remove_file(destination);
+            return match rollback {
+                Ok(()) => Err(format!("Could not re-check the source before removal; the staged move was rolled back: {error}")),
+                Err(rollback_error) => Err(format!(
+                    "Could not re-check the source ({error}) or roll back the destination ({}): {rollback_error}",
+                    destination.display()
+                )),
+            };
+        }
+    }
+
+    if let Err(error) = fs::remove_file(source) {
+        return match fs::remove_file(destination) {
+            Ok(()) => Err(format!("Could not remove the original file; the move was rolled back: {error}")),
+            Err(rollback_error) => Err(format!(
+                "Could not remove the original file ({error}) or roll back the destination ({}): {rollback_error}",
+                destination.display()
+            )),
+        };
+    }
+
+    Ok(())
+}
+
+fn requires_manual_recovery(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("rollback failed")
+        || message.contains("could not be rolled back")
+        || message.contains("or roll back the destination")
+        || message.contains("or remove the staged destination")
+        || message.contains("could not be removed")
+}
+
+fn journaled_move(
+    state: &AppState,
+    source: &Path,
+    destination: &Path,
+    file_name: &str,
+) -> Result<(), String> {
+    let operation_id = {
+        let db = state.db.lock().map_err(|_| "History database is unavailable")?;
+        db.execute(
+            "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'pending',?4)",
+            rusqlite::params![
+                source.to_string_lossy().to_string(),
+                destination.to_string_lossy().to_string(),
+                file_name,
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .map_err(|error| format!("Could not prepare operation history before moving the file: {error}"))?;
+        db.last_insert_rowid()
+    };
+
+    if let Err(error) = move_file_no_replace(source, destination) {
+        let status = if requires_manual_recovery(&error) { "needs_attention" } else { "failed" };
+        if let Ok(db) = state.db.lock() {
+            let _ = db.execute("UPDATE operations SET status=?1 WHERE id=?2", rusqlite::params![status, operation_id]);
+        }
+        return Err(format!("Could not safely move {file_name}: {error}"));
+    }
+
+    let db = state.db.lock().map_err(|_| {
+        "File was moved, but the history database is unavailable. Sortlume will reconcile this pending operation when it next starts.".to_string()
+    })?;
+    db.execute("UPDATE operations SET status='moved' WHERE id=?1", [operation_id])
+        .map_err(|error| format!(
+            "{file_name} was moved successfully, but its history status could not be finalized ({error}). Sortlume will reconcile this pending operation when it next starts."
+        ))?;
+
+    Ok(())
+}
+
+pub(crate) fn recover_pending_operations(db: &Connection) -> Result<(), String> {
+    let pending = {
+        let mut statement = db
+            .prepare("SELECT id, source, destination, status FROM operations WHERE status IN ('pending', 'undo_pending')")
+            .map_err(|error| format!("Could not inspect pending file operations: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|error| format!("Could not read pending file operations: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Could not decode pending file operations: {error}"))?
+    };
+
+    for (id, source, destination, previous_status) in pending {
+        let source_exists = entry_exists(Path::new(&source));
+        let destination_exists = entry_exists(Path::new(&destination));
+        let recovered_status = match (previous_status.as_str(), source_exists, destination_exists) {
+            ("pending", true, false) => "failed",
+            ("pending", false, true) => "moved",
+            ("undo_pending", true, false) => "undone",
+            ("undo_pending", false, true) => "moved",
+            _ => "needs_attention",
+        };
+        db.execute(
+            "UPDATE operations SET status=?1 WHERE id=?2",
+            rusqlite::params![recovered_status, id],
+        )
+        .map_err(|error| format!("Could not reconcile operation {id}: {error}"))?;
+    }
+
+    Ok(())
 }
 
 fn is_hidden_or_system(metadata: &fs::Metadata) -> bool {
@@ -338,12 +607,11 @@ pub fn preview_organize(
 
     let mut plan = Vec::new();
     for raw_path in selected_paths {
-        let source = match PathBuf::from(&raw_path).canonicalize() {
-            Ok(source) => source,
-            Err(_) => continue,
-        };
+        let source = PathBuf::from(&raw_path)
+            .canonicalize()
+            .map_err(|error| format!("A selected file is no longer available. Rescan the folder and try again: {error}"))?;
         if !is_inside_root(&root, &source) || !source.is_file() || source.parent() != Some(root.as_path()) {
-            continue;
+            return Err("A selected file is no longer directly inside the chosen folder. Rescan before previewing.".into());
         }
 
         let file_name = match source.file_name().and_then(|value| value.to_str()) {
@@ -351,12 +619,11 @@ pub fn preview_organize(
             None => continue,
         };
         let extension = source.extension().and_then(|value| value.to_str()).unwrap_or("");
-        let category = match category_for(extension, &rules) {
-            Some(category) => category.to_string(),
-            None => continue,
-        };
+        let category = category_for(extension, &rules)
+            .ok_or("A selected file no longer matches an enabled organizing rule. Review your selection and rules.")?
+            .to_string();
         let destination = root.join(&category).join(&file_name);
-        let conflict = destination.exists();
+        let conflict = entry_exists(&destination);
 
         plan.push(PlannedMove {
             root: root.to_string_lossy().to_string(),
@@ -411,7 +678,7 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
         if !destinations.insert(expected_destination.clone()) {
             return Err("The selected files contain duplicate destinations.".into());
         }
-        if expected_destination.exists() {
+        if entry_exists(&expected_destination) {
             return Err(format!(
                 "Destination already exists; it was not overwritten: {}",
                 expected_destination.display()
@@ -438,45 +705,21 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
                 .file_name()
                 .ok_or("Destination has no filename")?,
         );
-        if destination.exists() {
+        if entry_exists(&destination) {
             return Err(format!(
                 "Destination appeared during the operation; it was not overwritten: {}",
                 destination.display()
             ));
         }
 
-        fs::rename(&source, &destination)
-            .map_err(|error| format!("Could not move {file_name}: {error}"))?;
-
-        let journal_result = match state.db.lock() {
-            Ok(db) => db.execute(
-                "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'moved',?4)",
-                rusqlite::params![
-                    source.to_string_lossy().to_string(),
-                    destination.to_string_lossy().to_string(),
-                    file_name,
-                    Utc::now().to_rfc3339()
-                ],
-            ),
-            Err(_) => {
-                return match fs::rename(&destination, &source) {
-                    Ok(()) => Err("History database was unavailable; the file move was rolled back.".into()),
-                    Err(rollback_error) => Err(format!(
-                        "History database was unavailable and the file could not be restored. It remains at {}: {rollback_error}",
-                        destination.display()
-                    )),
-                };
-            }
-        };
-        if let Err(error) = journal_result {
-            return match fs::rename(&destination, &source) {
-                Ok(()) => Err(format!("Could not save operation history; the move was rolled back: {error}")),
-                Err(rollback_error) => Err(format!(
-                    "Could not save operation history ({error}) and could not restore the file. It remains at {}: {rollback_error}",
-                    destination.display()
-                )),
-            };
+        if let Err(error) = journaled_move(&state, &source, &destination, &file_name) {
+            return Err(if completed > 0 {
+                format!("Moved {completed} file(s) before stopping. {error}")
+            } else {
+                error
+            });
         }
+
         completed += 1;
     }
 
@@ -516,7 +759,7 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
         .map_err(|error| format!("Operation not found: {error}"))?;
 
     if status != "moved" {
-        return Err("This operation has already been undone.".into());
+        return Err("This operation is not currently available to undo.".into());
     }
     let source_path = PathBuf::from(&source);
     let destination_path = PathBuf::from(&destination)
@@ -525,8 +768,8 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
     if !destination_path.is_file() {
         return Err("The moved item is not a regular file.".into());
     }
-    if source_path.exists() {
-        return Err("The original location already contains a file; undo will not overwrite it.".into());
+    if entry_exists(&source_path) {
+        return Err("The original location already contains an entry; undo will not overwrite it.".into());
     }
     let original_parent = source_path.parent().ok_or("Invalid original path")?;
     let canonical_original_parent = original_parent
@@ -537,23 +780,204 @@ pub fn undo_operation(id: i64, state: State<'_, AppState>) -> Result<(), String>
         return Err("The recorded paths failed safety validation.".into());
     }
 
-    fs::rename(&destination_path, &source_path)
-        .map_err(|error| format!("Could not restore file: {error}"))?;
-    if let Err(error) = db.execute("UPDATE operations SET status='undone' WHERE id=?1", [id]) {
-        return match fs::rename(&source_path, &destination_path) {
-            Ok(()) => Err(format!("Undo was rolled back because history could not be updated: {error}")),
-            Err(rollback_error) => Err(format!(
-                "History could not be updated ({error}) and the file could not be moved back to its organized location. It remains at {}: {rollback_error}",
-                source_path.display()
-            )),
-        };
+    let changed = db.execute(
+        "UPDATE operations SET status='undo_pending' WHERE id=?1 AND status='moved'",
+        [id],
+    ).map_err(|error| format!("Could not prepare undo history: {error}"))?;
+    if changed != 1 {
+        return Err("This operation changed before undo could begin. Refresh history and try again.".into());
     }
+    drop(db);
+
+    if let Err(error) = move_file_no_replace(&destination_path, &source_path) {
+        let status = if requires_manual_recovery(&error) { "needs_attention" } else { "moved" };
+        if let Ok(db) = state.db.lock() {
+            let _ = db.execute(
+                "UPDATE operations SET status=?1 WHERE id=?2 AND status='undo_pending'",
+                rusqlite::params![status, id],
+            );
+        }
+        return Err(format!("Could not safely restore the file: {error}"));
+    }
+
+    let db = state.db.lock().map_err(|_| {
+        "The file was restored, but its history could not be finalized. Sortlume will reconcile this pending undo when it next starts.".to_string()
+    })?;
+    db.execute(
+        "UPDATE operations SET status='undone' WHERE id=?1 AND status='undo_pending'",
+        [id],
+    ).map_err(|error| format!(
+        "The file was restored, but its history status could not be finalized ({error}). Sortlume will reconcile this pending undo when it next starts."
+    ))?;
+
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_test_directory(label: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("sortlume-{label}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&path).expect("temporary directory should be created");
+        path
+    }
+
+    #[test]
+    fn journaled_move_records_success_and_refused_conflicts() {
+        use std::sync::Mutex;
+
+        let directory = unique_test_directory("journal");
+        let source = directory.join("source.txt");
+        let destination = directory.join("organized.txt");
+        let conflict_source = directory.join("conflict-source.txt");
+        let conflict_destination = directory.join("existing.txt");
+        fs::write(&source, b"journal this move").expect("source");
+        fs::write(&conflict_source, b"leave this source").expect("conflict source");
+        fs::write(&conflict_destination, b"never overwrite").expect("existing destination");
+
+        let db = Connection::open_in_memory().expect("in-memory database");
+        db.execute_batch(
+            "CREATE TABLE operations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'moved',
+                created_at TEXT NOT NULL
+            );",
+        ).expect("operation table");
+        let state = AppState { db: Mutex::new(db) };
+
+        journaled_move(&state, &source, &destination, "source.txt").expect("journaled move");
+        let error = journaled_move(&state, &conflict_source, &conflict_destination, "conflict-source.txt")
+            .expect_err("existing destination must be refused");
+        assert!(error.contains("already exists"));
+        assert!(!entry_exists(&source));
+        assert_eq!(fs::read(&destination).expect("moved content"), b"journal this move");
+        assert_eq!(fs::read(&conflict_source).expect("conflict source remains"), b"leave this source");
+        assert_eq!(fs::read(&conflict_destination).expect("existing content"), b"never overwrite");
+
+        let db = state.db.lock().expect("database lock");
+        let statuses = db.prepare("SELECT status FROM operations ORDER BY id")
+            .expect("status query")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("status rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("status values");
+        assert_eq!(statuses, vec!["moved".to_string(), "failed".to_string()]);
+        drop(db);
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn no_replace_move_preserves_content_and_removes_source() {
+        let directory = unique_test_directory("move");
+        let source = directory.join("source.txt");
+        let destination = directory.join("destination.txt");
+        fs::write(&source, b"Sortlume test content").expect("source file");
+        move_file_no_replace(&source, &destination).expect("safe move");
+
+        assert!(!entry_exists(&source));
+        assert_eq!(fs::read(&destination).expect("destination content"), b"Sortlume test content");
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn concurrent_moves_cannot_replace_the_same_destination() {
+        let directory = unique_test_directory("race");
+        let source_a = directory.join("source-a.txt");
+        let source_b = directory.join("source-b.txt");
+        let destination = directory.join("shared-destination.txt");
+        fs::write(&source_a, b"first").expect("first source");
+        fs::write(&source_b, b"second").expect("second source");
+
+        let destination_a = destination.clone();
+        let thread_a = std::thread::spawn(move || move_file_no_replace(&source_a, &destination_a));
+        let destination_b = destination.clone();
+        let thread_b = std::thread::spawn(move || move_file_no_replace(&source_b, &destination_b));
+        let result_a = thread_a.join().expect("first worker");
+        let result_b = thread_b.join().expect("second worker");
+
+        assert_ne!(result_a.is_ok(), result_b.is_ok(), "exactly one move must claim the destination");
+        let contents = fs::read(&destination).expect("winning destination");
+        assert!(contents == b"first" || contents == b"second");
+        assert_ne!(entry_exists(&directory.join("source-a.txt")), entry_exists(&directory.join("source-b.txt")));
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn no_replace_move_never_overwrites_an_existing_destination() {
+        let directory = unique_test_directory("conflict");
+        let source = directory.join("source.txt");
+        let destination = directory.join("destination.txt");
+        fs::write(&source, b"source data").expect("source file");
+        fs::write(&destination, b"keep this data").expect("existing destination");
+
+        let error = move_file_no_replace(&source, &destination).expect_err("existing target must be refused");
+        assert!(error.contains("already exists"));
+        assert_eq!(fs::read(&source).expect("source remains"), b"source data");
+        assert_eq!(fs::read(&destination).expect("destination remains"), b"keep this data");
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn startup_recovery_reconciles_pending_move_and_undo_states() {
+        let directory = unique_test_directory("recovery");
+        let source_failed = directory.join("source-failed");
+        let destination_moved = directory.join("destination-moved");
+        let source_undone = directory.join("source-undone");
+        let destination_undo_pending = directory.join("destination-undo-pending");
+        let source_ambiguous = directory.join("source-ambiguous");
+        let destination_ambiguous = directory.join("destination-ambiguous");
+
+        fs::write(&source_failed, b"still here").expect("failed source");
+        fs::write(&destination_moved, b"moved").expect("moved destination");
+        fs::write(&source_undone, b"restored").expect("undone source");
+        fs::write(&destination_undo_pending, b"still organized").expect("undo-pending destination");
+        fs::write(&source_ambiguous, b"both exist").expect("ambiguous source");
+        fs::write(&destination_ambiguous, b"both exist").expect("ambiguous destination");
+
+        let db = Connection::open_in_memory().expect("in-memory database");
+        db.execute_batch(
+            "CREATE TABLE operations (
+                id INTEGER PRIMARY KEY,
+                source TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                status TEXT NOT NULL
+            );",
+        ).expect("operation table");
+
+        let rows = [
+            (1, source_failed.to_string_lossy().to_string(), directory.join("missing-a").to_string_lossy().to_string(), "pending"),
+            (2, directory.join("missing-b").to_string_lossy().to_string(), destination_moved.to_string_lossy().to_string(), "pending"),
+            (3, source_undone.to_string_lossy().to_string(), directory.join("missing-c").to_string_lossy().to_string(), "undo_pending"),
+            (4, directory.join("missing-d").to_string_lossy().to_string(), destination_undo_pending.to_string_lossy().to_string(), "undo_pending"),
+            (5, source_ambiguous.to_string_lossy().to_string(), destination_ambiguous.to_string_lossy().to_string(), "pending"),
+        ];
+        for (id, source, destination, status) in rows {
+            db.execute(
+                "INSERT INTO operations(id,source,destination,status) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![id, source, destination, status],
+            ).expect("insert recovery fixture");
+        }
+
+        recover_pending_operations(&db).expect("recover pending operations");
+        let statuses = [1, 2, 3, 4, 5].map(|id| {
+            db.query_row("SELECT status FROM operations WHERE id=?1", [id], |row| row.get::<_, String>(0))
+                .expect("recovered status")
+        });
+        assert_eq!(
+            statuses.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["failed", "moved", "undone", "moved", "needs_attention"]
+        );
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
 
     #[test]
     fn known_extensions_map_to_expected_folders() {
@@ -568,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_priority_selects_the_lowest_numbered_matching_category() {
+    fn ambiguous_rules_are_rejected_and_priority_resolution_is_deterministic() {
         let rules = vec![
             OrganizingRule {
                 name: "Documents".into(),
@@ -581,7 +1005,7 @@ mod tests {
                 priority: 5,
             },
         ];
-        assert!(validate_rules(&rules).is_ok());
+        assert!(validate_rules(&rules).is_err());
         assert_eq!(category_for("pdf", &rules), Some("School"));
     }
 
@@ -602,10 +1026,69 @@ mod tests {
         assert!(validate_rules(&duplicate_in_same_rule).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn destination_check_detects_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("sortlume-symlink-test-{unique}"));
+        fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let link = directory.join("dangling-link");
+        symlink("missing-target", &link).expect("dangling symlink should be created");
+
+        assert!(entry_exists(&link));
+        assert!(!entry_exists(&directory.join("missing-entry")));
+
+        fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+
     #[test]
     fn root_containment_rejects_sibling_paths() {
         let root = Path::new("C:/Users/test/Downloads");
         assert!(is_inside_root(root, &root.join("file.pdf")));
         assert!(!is_inside_root(root, Path::new("C:/Users/test/Downloads-old/file.pdf")));
+    }
+
+    #[test]
+    fn rule_validation_rejects_extensions_shared_between_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "School".into(),
+                extensions: vec!["PDF".into()],
+                priority: 5,
+            },
+        ];
+
+        let error = validate_rules(&rules).expect_err("shared extensions must be rejected");
+        assert!(error.contains(".pdf"));
+        assert!(error.contains("more than one category"));
+    }
+
+    #[test]
+    fn rule_validation_accepts_distinct_extensions_across_categories() {
+        let rules = vec![
+            OrganizingRule {
+                name: "Documents".into(),
+                extensions: vec!["pdf".into(), ".docx".into()],
+                priority: 10,
+            },
+            OrganizingRule {
+                name: "Images".into(),
+                extensions: vec!["jpg".into(), "png".into()],
+                priority: 20,
+            },
+        ];
+
+        assert!(validate_rules(&rules).is_ok());
     }
 }

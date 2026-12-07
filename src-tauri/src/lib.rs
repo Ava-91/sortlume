@@ -32,9 +32,12 @@ fn start_folder_watch(
 
     let app_handle = app.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |event: notify::Result<notify::Event>| {
-            if event.is_ok() {
+        move |event: notify::Result<notify::Event>| match event {
+            Ok(_) => {
                 let _ = app_handle.emit("folder-changed", ());
+            }
+            Err(error) => {
+                let _ = app_handle.emit("folder-watch-error", error.to_string());
             }
         },
         notify::Config::default(),
@@ -69,25 +72,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let path = database_path(app.handle())?;
-            let db = Connection::open(path)?;
-            db.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA foreign_keys=ON;
-                 CREATE TABLE IF NOT EXISTS operations (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   source TEXT NOT NULL,
-                   destination TEXT NOT NULL,
-                   file_name TEXT NOT NULL,
-                   status TEXT NOT NULL DEFAULT 'moved',
-                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                 );
-                 CREATE TABLE IF NOT EXISTS organizing_rules (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   name TEXT NOT NULL UNIQUE,
-                   extensions TEXT NOT NULL,
-                   priority INTEGER NOT NULL DEFAULT 0
-                 );",
-            )?;
+            let mut db = Connection::open(path)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            db.pragma_update(None, "synchronous", "FULL")?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
+            storage::migrate_database(&mut db).map_err(std::io::Error::other)?;
+            commands::recover_pending_operations(&db).map_err(std::io::Error::other)?;
             app.manage(AppState { db: Mutex::new(db) });
             app.manage(WatcherState {
                 watcher: Mutex::new(None),
@@ -110,3 +101,4 @@ pub fn run() {
 }
 
 mod commands;
+mod storage;

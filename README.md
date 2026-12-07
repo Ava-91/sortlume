@@ -12,7 +12,9 @@ A lightweight, privacy-first Windows desktop file organizer. Sortlume scans a fo
 - Persist custom rules and operation history in a local SQLite database.
 - Optionally monitor one selected folder while the app is open; changes refresh the preview only.
 - Skip hidden files and common incomplete-download suffixes.
-- Refuse destination collisions; never intentionally overwrite existing files.
+- Refuse destination collisions with an OS-level no-replace move on Windows; never intentionally overwrite an existing file.
+- Stage cross-volume copies beside the destination and publish them with a no-replace operation before removing the source.
+- Journal moves before touching files and reconcile interrupted operations at startup; ambiguous cases are marked for review rather than guessed.
 - Undo recorded moves when the original location is still available.
 - Process files locally without accounts, telemetry, cloud services, or AI classification.
 
@@ -21,15 +23,15 @@ Files with unrecognized extensions are left where they are. Subfolders are not r
 ## Stack
 
 - Tauri 2 + Rust
-- React + TypeScript + Vite
+- React + TypeScript + Vite (exact direct dependency versions and a committed npm lockfile; use `npm ci`)
 - SQLite via rusqlite
 - notify for opt-in folder monitoring
 
 ## Development
 
-Requirements: Node.js 22+, npm, Rust stable, Windows MSVC C++ build tools, and WebView2.
+Requirements: Node.js 22.16.0 with npm 10.9.2, Rust stable, Windows MSVC C++ build tools, and WebView2.
 
-    npm install
+    npm ci
     npm run tauri:dev
 
 Build a Windows installer:
@@ -38,6 +40,8 @@ Build a Windows installer:
 
 Frontend checks:
 
+    npm ci
+    npm run test
     npm run typecheck
     npm run build
 
@@ -57,9 +61,12 @@ Rust checks:
 - Category names and extensions are validated server-side; an extension can belong to only one category.
 - Undo is refused if the moved file is missing or the original location is occupied.
 - The operation journal and rules are stored in the app's local application-data directory.
+- SQLite schema changes are versioned and transactional; the database uses WAL mode, full synchronous commits, and a bounded busy timeout.
+- Interrupted `pending` and `undo_pending` operations are reconciled at startup. If both paths exist or neither path exists, history marks the operation `needs_attention` and does not delete either file.
+- Read-only files on a different volume are refused with an explanation rather than moved using a weaker overwrite-prone fallback.
 - Folder monitoring runs only while the app is open and does not trigger automatic file moves.
 
-Start with a disposable test folder and keep backups of important files. A process crash, filesystem race, or external program modifying files can still interrupt an operation; this is early software.
+Start with a disposable test folder and keep backups of important files. Windows same-volume moves use the native no-replace rename operation. Cross-volume moves publish a fully copied staging file without replacing a destination, then remove the source; a crash between those steps can leave both copies, which startup recovery flags for review. Filesystem hardware failure and external programs changing files remain outside Sortlume's control.
 
 ## Roadmap
 
@@ -69,7 +76,11 @@ Start with a disposable test folder and keep backups of important files. A proce
 - [ ] Download-completion stability checks and configurable debounce.
 - [ ] Tray controls, startup options, notifications, and per-folder pause modes.
 - [ ] Recursive scanning, duplicate handling, richer history filters, and recovery UX.
-- [ ] Windows installer testing and automated end-to-end desktop tests.
+- [ ] Versioned SQLite schema migration and interrupted-operation recovery (pending CI verification).
+- [ ] Windows same-volume no-replace moves and staged cross-volume publication (pending CI verification).
+- [ ] CI smoke test for Windows install, version upgrade, app launch, and preservation of app data (workflow added; run pending).
+- [x] Committed npm and Cargo lockfiles with locked CI builds.
+- [ ] Full interactive desktop end-to-end tests on clean Windows machines.
 
 ## License
 
