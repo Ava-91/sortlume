@@ -40,11 +40,13 @@ export default function App() {
   const [visibleFileCount, setVisibleFileCount] = useState(100);
 
   const refreshHistory = useCallback(async () => {
-    if (!isDesktop) return;
+    if (!isDesktop) return true;
     try {
       setHistory(await invoke<Operation[]>("get_history"));
+      return true;
     } catch (error) {
       setNotice({ kind: "error", text: "Could not load activity history: " + String(error) });
+      return false;
     }
   }, []);
   const refreshRules = useCallback(async () => {
@@ -75,8 +77,8 @@ export default function App() {
       }
     } catch (e) { setNotice({kind:"error",text:String(e)}); }
   };
-  const scan = useCallback(async (path = folder, preserveSelection = false, quiet = false) => {
-    if (!path) return;
+  const scan = useCallback(async (path = folder, preserveSelection = false, quiet = false): Promise<boolean> => {
+    if (!path) return false;
     setLoading(true); if (!quiet) setNotice(null); setPlan([]); setPlanSelected([]); setShowPlan(false);
     try {
       const result = await invoke<ScanResult>("scan_directory", { path });
@@ -87,8 +89,11 @@ export default function App() {
       const availablePaths = new Set(result.files.map(file => file.path));
       setSelected(current => preserveSelection ? current.filter(item => availablePaths.has(item)) : []);
       if (!quiet) setNotice({kind:"success",text:`Found ${result.files.length} files · ${formatFileSize(result.total_size)}`});
-    } catch (e) { if (!quiet) setNotice({kind:"error",text:String(e)}); else setNotice({kind:"error",text:"Folder refresh failed: "+String(e)}); }
-    finally { setLoading(false); }
+      return true;
+    } catch (e) {
+      setNotice({kind:"error",text:quiet ? "Folder refresh failed: "+String(e) : String(e)});
+      return false;
+    } finally { setLoading(false); }
   }, [folder]);
 
   const saveRules = async () => {
@@ -98,8 +103,8 @@ export default function App() {
       const saved = await invoke<OrganizingRule[]>("save_organizing_rules", { rules });
       setRules(saved);
       setSavedRules(saved);
-      if (folder) await scan(folder, true);
-      setNotice({ kind: "success", text: "Your organizing rules were saved on this device." });
+      const refreshed = folder ? await scan(folder, true, true) : true;
+      if (refreshed) setNotice({ kind: "success", text: "Your organizing rules were saved on this device." });
     } catch (error) {
       setNotice({ kind: "error", text: String(error) });
     } finally {
@@ -201,8 +206,10 @@ export default function App() {
     setApplying(true);
     try {
       const count = await invoke<number>("apply_moves", { moves: safe });
-      setShowPlan(false); setPlan([]); setPlanSelected([]); await scan(folder, true, true); await refreshHistory();
-      setNotice({kind:"success",text:`Moved ${count} files. Your operation history is updated.`});
+      setShowPlan(false); setPlan([]); setPlanSelected([]);
+      const scanOk = await scan(folder, true, true);
+      const historyOk = await refreshHistory();
+      if (scanOk && historyOk) setNotice({kind:"success",text:`Moved ${count} files. Your operation history is updated.`});
     } catch(e) {
       // A later OS-level failure can happen after earlier files have moved.
       await refreshHistory();
@@ -214,9 +221,9 @@ export default function App() {
   const undo = async (id:number) => {
     try {
       await invoke("undo_operation", { id });
-      await scan(folder, true, true);
-      await refreshHistory();
-      setNotice({kind:"success",text:"Move successfully undone."});
+      const scanOk = await scan(folder, true, true);
+      const historyOk = await refreshHistory();
+      if (scanOk && historyOk) setNotice({kind:"success",text:"Move successfully undone."});
     } catch(e) { setNotice({kind:"error",text:String(e)}); }
   };
   const ruleForExtension = (extension: string) => findRuleForExtension(extension, rules);
