@@ -45,7 +45,7 @@ export function RulesPage({
                   <label>Extensions<input value={rule.extensions.join(", ")} onChange={event=>onUpdateRule(index,{extensions:event.target.value.split(",").map(value=>value.trim()).filter(Boolean)})}/></label>
                   <details className="priority-details"><summary>Priority: {rule.priority}</summary><label>Priority<input type="number" min="0" max="1000" value={rule.priority} onChange={event=>onUpdateRule(index,{priority:Number(event.target.value)})}/></label></details>
                 </div>
-                <button className="remove-rule" title={`Remove ${rule.name}`} onClick={()=>onRemoveRule(index)}><X size={15}/></button>
+                <button className="remove-rule" aria-label={`Remove ${rule.name}`} title={`Remove ${rule.name}`} onClick={()=>onRemoveRule(index)}><X size={15}/></button>
               </div>;
             })}
             {ruleErrors.length>0&&<div className="rule-errors"><strong>Fix these before saving</strong><ul>{ruleErrors.map(error=><li key={error}>{error}</li>)}</ul></div>}
