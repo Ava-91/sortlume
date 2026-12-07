@@ -32,9 +32,12 @@ fn start_folder_watch(
 
     let app_handle = app.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |event: notify::Result<notify::Event>| {
-            if event.is_ok() {
+        move |event: notify::Result<notify::Event>| match event {
+            Ok(_) => {
                 let _ = app_handle.emit("folder-changed", ());
+            }
+            Err(error) => {
+                let _ = app_handle.emit("folder-watch-error", error.to_string());
             }
         },
         notify::Config::default(),
