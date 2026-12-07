@@ -79,7 +79,7 @@ Start with a disposable test folder and keep backups of important files. Windows
 - [x] Versioned SQLite schema migration and interrupted-operation recovery.
 - [x] Windows same-volume no-replace moves and staged cross-volume publication.
 - [x] CI smoke test for Windows install, version upgrade, app launch, and preservation of app data.
-- [ ] Committed npm lockfile and fully reproducible frontend dependency installation.
+- [x] Committed npm and Cargo lockfiles with locked CI builds.
 - [ ] Full interactive desktop end-to-end tests on clean Windows machines.
 
 ## License
