@@ -374,3 +374,5 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--lime); c
   .nav-item { justify-content: center; padding-left: 0; padding-right: 0; font-size: 0; }
   .nav-item svg { flex: 0 0 auto; }
 }
+
+.status.pending, .status.undo_pending { color: #b7c7a2; }
