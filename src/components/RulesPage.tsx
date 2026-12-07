@@ -35,7 +35,7 @@ export function RulesPage({
   return (
 <div className="workspace-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> ORGANIZATION</div><h1>Organizing rules</h1><p>Changes stay as drafts until saved. Each extension should belong to one category.</p></div><div className="rule-header-actions">{rulesDirty&&<span className="unsaved-label">Unsaved changes</span>}<button className="button secondary small" onClick={onDiscard} disabled={!rulesDirty}>Discard</button><button className="button primary" onClick={onSave} disabled={loading||!rulesDirty||ruleErrors.length>0}><Check size={14}/> Save rules</button></div></div>
           <section className="panel rules-panel">
-            <div className="panel-heading"><div><h2>Destination categories</h2><p>Lower priority numbers win if rules overlap. Save to apply changes.</p></div><span className="count-badge">{rules.length} categories</span></div>
+            <div className="panel-heading"><div><h2>Destination categories</h2><p>Priority controls category ordering. Duplicate extension assignments are rejected.</p></div><span className="count-badge">{rules.length} categories</span></div>
             {rules.map((rule,index)=>{
               const Icon = rule.name.toLowerCase().includes("image") ? Image : rule.name.toLowerCase().includes("video") ? Video : rule.name.toLowerCase().includes("audio") ? Music2 : rule.name.toLowerCase().includes("archive") ? FileArchive : rule.name.toLowerCase().includes("document") ? FileText : Folder;
               return <div className="editable-rule" key={index}>
