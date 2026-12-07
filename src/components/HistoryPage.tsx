@@ -8,8 +8,8 @@ type HistoryPageProps = {
   onQueryChange: (value: string) => void;
   status: string;
   onStatusChange: (value: string) => void;
-  onRefresh: () => void | Promise<void>;
-  onUndo: (id: number) => void | Promise<void>;
+  onRefresh: () => unknown;
+  onUndo: (id: number) => unknown;
 };
 export function HistoryPage({
   history,
