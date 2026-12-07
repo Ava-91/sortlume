@@ -277,6 +277,9 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
 
     let metadata = fs::metadata(source)
         .map_err(|error| format!("Could not inspect source file: {error}"))?;
+    if metadata.permissions().readonly() {
+        return Err("This file is read-only. Change its permissions before moving it so Sortlume can preserve the original file safely.".into());
+    }
     let parent = destination.parent().ok_or("Destination has no parent folder")?;
     let mut staging_path = None;
     let mut staging_file = None;
@@ -306,9 +309,6 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
         io::copy(&mut input, &mut staging_file)
             .map_err(|error| format!("Could not copy file contents: {error}"))?;
         staging_file
-            .set_permissions(metadata.permissions())
-            .map_err(|error| format!("Could not preserve file permissions: {error}"))?;
-        staging_file
             .sync_all()
             .map_err(|error| format!("Could not flush staged file to disk: {error}"))?;
         Ok(())
@@ -336,6 +336,17 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
             Ok(()) => Err(format!("Could not clean up the staging file; the move was rolled back: {error}")),
             Err(rollback_error) => Err(format!(
                 "Staging cleanup failed ({error}) and the destination could not be rolled back ({}): {rollback_error}",
+                destination.display()
+            )),
+        };
+    }
+
+    if let Err(error) = fs::set_permissions(destination, metadata.permissions()) {
+        let rollback = fs::remove_file(destination);
+        return match rollback {
+            Ok(()) => Err(format!("Could not preserve source permissions; the move was rolled back: {error}")),
+            Err(rollback_error) => Err(format!(
+                "Could not preserve permissions ({error}) or remove the staged destination ({}): {rollback_error}",
                 destination.display()
             )),
         };
