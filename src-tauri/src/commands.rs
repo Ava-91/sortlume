@@ -245,51 +245,75 @@ fn entry_exists(path: &Path) -> bool {
 
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(windows)]
+fn move_path_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let source_wide = source.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let destination_wide = destination.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let moved = unsafe { MoveFileW(source_wide.as_ptr(), destination_wide.as_ptr()) };
+    if moved != 0 {
+        Ok(())
+    } else {
+        let code = unsafe { GetLastError() };
+        Err(std::io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+#[cfg(not(windows))]
+fn move_path_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, destination)?;
+    if let Err(error) = fs::remove_file(source) {
+        return match fs::remove_file(destination) {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(std::io::Error::other(format!(
+                "source removal failed ({error}); destination rollback failed ({rollback_error})"
+            ))),
+        };
+    }
+    Ok(())
+}
+
 fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
     if entry_exists(destination) {
         return Err(format!("Destination already exists: {}", destination.display()));
     }
-    let metadata = fs::metadata(source)
-        .map_err(|error| format!("Could not inspect source file: {error}"))?;
-    if metadata.permissions().readonly() {
-        return Err("This file is read-only. Change its permissions before moving it so Sortlume can preserve the original file safely.".into());
-    }
 
-    // A hard link claims the destination name atomically and fails if it exists.
-    // It also preserves the original file's metadata when both paths share a volume.
-    match fs::hard_link(source, destination) {
-        Ok(()) => {
-            if let Err(error) = fs::remove_file(source) {
-                return match fs::remove_file(destination) {
-                    Ok(()) => Err(format!("Could not remove the original file; the move was rolled back: {error}")),
-                    Err(rollback_error) => Err(format!(
-                        "Could not remove the original file ({error}) or roll back the destination ({}): {rollback_error}",
-                        destination.display()
-                    )),
-                };
-            }
-            return Ok(());
-        }
+    // MoveFileW is an atomic, no-replace rename on Windows. On other platforms,
+    // a hard-link/unlink pair atomically claims the destination name.
+    match move_path_no_replace(source, destination) {
+        Ok(()) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(format!("Destination already exists: {}", destination.display()));
         }
-        Err(_) => {
-            // Cross-volume moves cannot hard-link the source. Copy to a temporary
-            // file beside the destination, then hard-link that complete file into
-            // place so the final destination name is still claimed atomically.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(17) => {
+            // Windows cannot rename across volumes; stage a complete copy beside
+            // the destination and publish it with another no-replace MoveFileW.
         }
+        #[cfg(not(windows))]
+        Err(_) => {
+            // Hard links can fail across volumes or on filesystems without support.
+            // A staged file on the destination volume still permits an atomic claim.
+        }
+        #[cfg(windows)]
+        Err(error) => return Err(format!("Could not move file without replacing a destination: {error}")),
     }
 
+    let metadata = fs::metadata(source)
+        .map_err(|error| format!("Could not inspect source file: {error}"))?;
+    if metadata.permissions().readonly() {
+        return Err("This file is read-only and is on a different volume. Change its permissions before moving it.".into());
+    }
     let parent = destination.parent().ok_or("Destination has no parent folder")?;
     let mut staging_path = None;
     let mut staging_file = None;
 
     for _ in 0..32 {
         let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            ".sortlume-tmp-{}-{sequence}",
-            std::process::id()
-        ));
+        let candidate = parent.join(format!(".sortlume-tmp-{}-{sequence}", std::process::id()));
         match OpenOptions::new().write(true).read(true).create_new(true).open(&candidate) {
             Ok(file) => {
                 staging_path = Some(candidate);
@@ -308,8 +332,7 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
             .map_err(|error| format!("Could not open source file: {error}"))?;
         io::copy(&mut input, &mut staging_file)
             .map_err(|error| format!("Could not copy file contents: {error}"))?;
-        staging_file
-            .sync_all()
+        staging_file.sync_all()
             .map_err(|error| format!("Could not flush staged file to disk: {error}"))?;
         Ok(())
     })();
@@ -320,7 +343,7 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
         return Err(error);
     }
 
-    if let Err(error) = fs::hard_link(&staging_path, destination) {
+    if let Err(error) = move_path_no_replace(&staging_path, destination) {
         let _ = fs::remove_file(&staging_path);
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(format!("Destination appeared during the operation: {}", destination.display()));
@@ -328,17 +351,6 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
         return Err(format!(
             "The destination filesystem cannot safely publish a no-overwrite move: {error}"
         ));
-    }
-
-    if let Err(error) = fs::remove_file(&staging_path) {
-        let rollback = fs::remove_file(destination);
-        return match rollback {
-            Ok(()) => Err(format!("Could not clean up the staging file; the move was rolled back: {error}")),
-            Err(rollback_error) => Err(format!(
-                "Staging cleanup failed ({error}) and the destination could not be rolled back ({}): {rollback_error}",
-                destination.display()
-            )),
-        };
     }
 
     if let Err(error) = fs::set_permissions(destination, metadata.permissions()) {
