@@ -610,37 +610,36 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
             ));
         }
 
-        fs::rename(&source, &destination)
-            .map_err(|error| format!("Could not move {file_name}: {error}"))?;
-
-        let journal_result = match state.db.lock() {
-            Ok(db) => db.execute(
-                "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'moved',?4)",
+        let operation_id = {
+            let db = state.db.lock().map_err(|_| "History database is unavailable")?;
+            db.execute(
+                "INSERT INTO operations (source,destination,file_name,status,created_at) VALUES (?1,?2,?3,'pending',?4)",
                 rusqlite::params![
                     source.to_string_lossy().to_string(),
                     destination.to_string_lossy().to_string(),
                     file_name,
                     Utc::now().to_rfc3339()
                 ],
-            ),
-            Err(_) => {
-                return match fs::rename(&destination, &source) {
-                    Ok(()) => Err("History database was unavailable; the file move was rolled back.".into()),
-                    Err(rollback_error) => Err(format!(
-                        "History database was unavailable and the file could not be restored. It remains at {}: {rollback_error}",
-                        destination.display()
-                    )),
-                };
-            }
+            )
+            .map_err(|error| format!("Could not prepare operation history before moving the file: {error}"))?;
+            db.last_insert_rowid()
         };
-        if let Err(error) = journal_result {
-            return match fs::rename(&destination, &source) {
-                Ok(()) => Err(format!("Could not save operation history; the move was rolled back: {error}")),
-                Err(rollback_error) => Err(format!(
-                    "Could not save operation history ({error}) and could not restore the file. It remains at {}: {rollback_error}",
-                    destination.display()
-                )),
-            };
+
+        if let Err(error) = move_file_no_replace(&source, &destination) {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.execute("UPDATE operations SET status='failed' WHERE id=?1", [operation_id]);
+            }
+            return Err(format!("Could not safely move {file_name}: {error}"));
+        }
+
+        let journal_update = state.db.lock()
+            .map_err(|_| "File was moved, but the history database is unavailable. Sortlume will reconcile this pending operation when it next starts.".to_string())?
+            .execute("UPDATE operations SET status='moved' WHERE id=?1", [operation_id]);
+
+        if let Err(error) = journal_update {
+            return Err(format!(
+                "{file_name} was moved successfully, but its history status could not be finalized ({error}). Sortlume will reconcile this pending operation when it next starts."
+            ));
         }
         completed += 1;
     }
