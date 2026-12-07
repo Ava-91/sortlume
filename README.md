@@ -76,9 +76,9 @@ Start with a disposable test folder and keep backups of important files. Windows
 - [ ] Download-completion stability checks and configurable debounce.
 - [ ] Tray controls, startup options, notifications, and per-folder pause modes.
 - [ ] Recursive scanning, duplicate handling, richer history filters, and recovery UX.
-- [x] Versioned SQLite schema migration and interrupted-operation recovery.
-- [x] Windows same-volume no-replace moves and staged cross-volume publication.
-- [x] CI smoke test for Windows install, version upgrade, app launch, and preservation of app data.
+- [ ] Versioned SQLite schema migration and interrupted-operation recovery (pending CI verification).
+- [ ] Windows same-volume no-replace moves and staged cross-volume publication (pending CI verification).
+- [ ] CI smoke test for Windows install, version upgrade, app launch, and preservation of app data (workflow added; run pending).
 - [x] Committed npm and Cargo lockfiles with locked CI builds.
 - [ ] Full interactive desktop end-to-end tests on clean Windows machines.
 
