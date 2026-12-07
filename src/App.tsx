@@ -211,7 +211,7 @@ export default function App() {
   const ruleForExtension = (extension: string) => findRuleForExtension(extension, rules);
   const eligibleFiles = files.filter(file => Boolean(ruleForExtension(file.extension)));
   const filtered = useMemo(()=>files.filter(file=>{
-    const category = rules.find(rule => rule.extensions.some(value => value.replace(/^\./, "").toLowerCase() === file.extension.toLowerCase()))?.name ?? "Unmatched";
+    const category = findRuleForExtension(file.extension, rules)?.name ?? "Unmatched";
     return file.name.toLowerCase().includes(query.toLowerCase()) && (categoryFilter === "all" || category === categoryFilter);
   }),[files,query,categoryFilter,rules]);
   const visibleFiles = filtered.slice(0,visibleFileCount);
