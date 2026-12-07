@@ -249,6 +249,11 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
     if entry_exists(destination) {
         return Err(format!("Destination already exists: {}", destination.display()));
     }
+    let metadata = fs::metadata(source)
+        .map_err(|error| format!("Could not inspect source file: {error}"))?;
+    if metadata.permissions().readonly() {
+        return Err("This file is read-only. Change its permissions before moving it so Sortlume can preserve the original file safely.".into());
+    }
 
     // A hard link claims the destination name atomically and fails if it exists.
     // It also preserves the original file's metadata when both paths share a volume.
@@ -275,11 +280,6 @@ fn move_file_no_replace(source: &Path, destination: &Path) -> Result<(), String>
         }
     }
 
-    let metadata = fs::metadata(source)
-        .map_err(|error| format!("Could not inspect source file: {error}"))?;
-    if metadata.permissions().readonly() {
-        return Err("This file is read-only. Change its permissions before moving it so Sortlume can preserve the original file safely.".into());
-    }
     let parent = destination.parent().ok_or("Destination has no parent folder")?;
     let mut staging_path = None;
     let mut staging_file = None;
