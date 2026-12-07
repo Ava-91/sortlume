@@ -376,3 +376,8 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--lime); c
 }
 
 .status.pending, .status.undo_pending { color: #b7c7a2; }
+
+.button { min-height: 36px; }
+.button.small { min-height: 36px; }
+.icon-button { min-width: 36px; min-height: 36px; }
+.file-row input[type="checkbox"], .plan-row input[type="checkbox"] { width: 18px; height: 18px; }
