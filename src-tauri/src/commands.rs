@@ -672,7 +672,13 @@ pub fn apply_moves(moves: Vec<PlannedMove>, state: State<'_, AppState>) -> Resul
             ));
         }
 
-        journaled_move(&state, &source, &destination, &file_name)?;
+        if let Err(error) = journaled_move(&state, &source, &destination, &file_name) {
+            return Err(if completed > 0 {
+                format!("Moved {completed} file(s) before stopping. {error}")
+            } else {
+                error
+            });
+        }
 
         completed += 1;
     }
