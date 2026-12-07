@@ -16,7 +16,6 @@ type RulesPageProps = {
   onUpdateRule: (index: number, patch: Partial<OrganizingRule>) => void;
   onRemoveRule: (index: number) => void;
 };
-
 export function RulesPage({
   rules,
   rulesDirty,
@@ -34,7 +33,7 @@ export function RulesPage({
 }: RulesPageProps) {
   return (
     <>
-<div className="workspace-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> ORGANIZATION</div><h1>Organizing rules</h1><p>Changes stay as drafts until saved. Each extension should belong to one category.</p></div><div className="rule-header-actions">{rulesDirty&&<span className="unsaved-label">Unsaved changes</span>}<button className="button secondary small" onClick={onDiscard} disabled={!rulesDirty}>Discard</button><button className="button primary" onClick={onSave} disabled={loading||!rulesDirty||ruleErrors.length>0}><Check size={14}/> Save rules</button></div></div>
+<div className="workspace-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> ORGANIZATION</div><h1>Organizing rules</h1><p>Changes stay as drafts until saved. Each extension should belong to one category.</p></div><div className="rule-header-actions">{rulesDirty&&<span className="unsaved-label">Unsaved changes</span>}<button className="button secondary small" onClick={()=>{onDiscard();}} disabled={!rulesDirty}>Discard</button><button className="button primary" onClick={onSave} disabled={loading||!rulesDirty||ruleErrors.length>0}><Check size={14}/> Save rules</button></div></div>
           <section className="panel rules-panel">
             <div className="panel-heading"><div><h2>Destination categories</h2><p>Priority controls category ordering. Duplicate extension assignments are rejected.</p></div><span className="count-badge">{rules.length} categories</span></div>
             {rules.map((rule,index)=>{
@@ -61,6 +60,7 @@ export function RulesPage({
             </div>
           </section>
           <div className="hint-card"><ShieldCheck size={18}/><div><strong>Preview before applying.</strong><p>Saving a rule never moves existing files. Scan your folder again, select the files you want, then review the proposed destinations.</p></div></div>
+        
     </>
   );
 }
