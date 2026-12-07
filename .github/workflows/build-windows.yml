@@ -82,6 +82,7 @@ jobs:
           $package = Get-Content "package.json" -Raw
           $package = $package.Replace('"@tauri-apps/api": "^2.9.0"', '"@tauri-apps/api": "2.13.0"')
           $package = $package.Replace('"@tauri-apps/plugin-dialog": "^2.4.0"', '"@tauri-apps/plugin-dialog": "2.9.0"')
+          $package = $package.Replace('"@tauri-apps/cli": "^2.9.0"', '"@tauri-apps/cli": "2.13.0"')
           Set-Content "package.json" $package
           npm install --no-audit --no-fund
           npm run tauri:build
